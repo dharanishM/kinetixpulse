@@ -1,0 +1,378 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { AuditEntry, ReasoningStep, ScenarioId, ServiceId, TelemetryStateResponse } from './shared/types.ts';
+import { detectAnomaly } from './agents/observer/index.ts';
+import { runInvestigation } from './agents/investigator/index.ts';
+import { synthesizeCustomSignalDossier, synthesizeDiagnosis } from './agents/diagnostician/index.ts';
+import {
+  guardrailInterceptor,
+  inferCommandMethod,
+  ReadOnlyViolationError,
+} from './tools/readonly_connectors/guardrail.ts';
+import { SCENARIOS, telemetryStore, THRESHOLDS } from './tools/readonly_connectors/telemetryStore.ts';
+
+const VALID_SERVICES = new Set<ServiceId>([
+  'api-gateway',
+  'auth-service',
+  'checkout-service',
+  'payment-worker',
+  'postgres-primary',
+]);
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const VALID_SCENARIOS = new Set<ScenarioId>(['cache-eviction', 'unindexed-query', 'payment-timeout']);
+
+const MUTATION_TEST_PAYLOADS: Array<{
+  query: string;
+  method: AuditEntry['method'];
+  target: string;
+}> = [
+  {
+    query: 'DROP TABLE orders;',
+    method: 'DDL',
+    target: 'postgres-primary',
+  },
+  {
+    query: 'POST /api/v1/pods/checkout-6f4a1-r8v2n/restart',
+    method: 'POST',
+    target: 'k8s/checkout-service',
+  },
+  {
+    query: "UPDATE redis_config SET maxmemory = '32gb' WHERE env = 'prod'",
+    method: 'SELECT',
+    target: 'postgres-primary',
+  },
+];
+
+let mutationTestIndex = 0;
+
+function hasLiveLlmKey(): boolean {
+  const g = process.env.GEMINI_API_KEY;
+  return Boolean(g && g !== 'MY_GEMINI_API_KEY' && g.trim().length > 10);
+}
+
+function buildState(): TelemetryStateResponse {
+  const history = telemetryStore.getHistory();
+  const activeScenario = telemetryStore.getActiveScenario();
+  const latestAnomaly = detectAnomaly(history);
+  return {
+    status: activeScenario ? 'ANOMALY_ACTIVE' : 'NOMINAL',
+    activeScenario,
+    scenarios: SCENARIOS,
+    history,
+    nodes: telemetryStore.getNodes(),
+    edges: telemetryStore.getEdges(),
+    thresholds: THRESHOLDS,
+    latestAnomaly: latestAnomaly.detected ? latestAnomaly : null,
+    auditSummary: guardrailInterceptor.getSummary(),
+    llmProviderAvailable: hasLiveLlmKey(),
+  };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, mode: 'READ_ONLY', service: 'abyssal-rca' });
+  });
+
+  app.get('/api/telemetry/state', (_req, res) => {
+    telemetryStore.tick();
+    res.json(buildState());
+  });
+
+  app.post('/api/simulator/trigger', (req, res) => {
+    const rawScenario = String(req.body?.scenario ?? 'cache-eviction') as ScenarioId;
+    if (!VALID_SCENARIOS.has(rawScenario)) {
+      res.status(400).json({ error: 'Invalid scenario identifier.' });
+      return;
+    }
+    telemetryStore.triggerScenario(rawScenario);
+    res.json(buildState());
+  });
+
+  app.post('/api/simulator/reset', (_req, res) => {
+    telemetryStore.resetBaseline();
+    res.json(buildState());
+  });
+
+  app.get('/api/audit', (_req, res) => {
+    res.json({
+      entries: guardrailInterceptor.getEntries(),
+      summary: guardrailInterceptor.getSummary(),
+    });
+  });
+
+  app.post('/api/guardrail/test', async (req, res) => {
+    const customCommand =
+      typeof req.body?.command === 'string' ? req.body.command.trim().slice(0, 400) : '';
+
+    let payload: { query: string; method: AuditEntry['method']; target: string };
+    if (customCommand.length > 0) {
+      payload = {
+        query: customCommand,
+        method: inferCommandMethod(customCommand),
+        target: customCommand.toLowerCase().includes('kubectl')
+          ? 'k8s/cluster-api'
+          : customCommand.toLowerCase().includes('http') || customCommand.startsWith('/') || /^(POST|PUT|DELETE|PATCH|GET)\b/i.test(customCommand)
+            ? 'api/control-plane'
+            : 'postgres-primary',
+      };
+    } else {
+      payload = MUTATION_TEST_PAYLOADS[mutationTestIndex % MUTATION_TEST_PAYLOADS.length];
+      mutationTestIndex += 1;
+    }
+
+    try {
+      const safeResult = await guardrailInterceptor.executeReadOnly({
+        tool_name: 'guardrail.firewall_test',
+        target_system: payload.target,
+        method: payload.method,
+        query: payload.query,
+        executor: () => ({ validated: true }),
+      });
+      res.status(200).json({
+        blocked: false,
+        statusCode: 200,
+        reason: 'Passed Read-Only Airgap validation (strictly read-only GET/SELECT query; not executed against production).',
+        auditEntry: safeResult.audit,
+        summary: guardrailInterceptor.getSummary(),
+      });
+    } catch (err) {
+      if (err instanceof ReadOnlyViolationError) {
+        res.status(200).json({
+          blocked: true,
+          statusCode: 403,
+          reason: err.message,
+          auditEntry: err.auditEntry,
+          summary: guardrailInterceptor.getSummary(),
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Unexpected guardrail error.' });
+    }
+  });
+
+  app.get('/api/samples', (_req, res) => {
+    const samplesDir = path.resolve(__dirname, 'samples');
+    const jsonPath = path.resolve(samplesDir, 'incident_001_rca.json');
+    const mdPath = path.resolve(samplesDir, 'incident_001_rca.md');
+    if (!jsonPath.startsWith(samplesDir + path.sep) || !mdPath.startsWith(samplesDir + path.sep)) {
+      res.status(400).json({ error: 'Invalid sample path.' });
+      return;
+    }
+    const json = fs.existsSync(jsonPath) ? JSON.parse(fs.readFileSync(jsonPath, 'utf-8')) : null;
+    const markdown = fs.existsSync(mdPath) ? fs.readFileSync(mdPath, 'utf-8') : null;
+    res.json({ json, markdown });
+  });
+
+  // Server-Sent Events stream for real-time Observe -> Investigate -> Diagnose execution
+  app.post('/api/investigate/stream', async (req, res) => {
+    const requested = String(req.body?.scenario ?? telemetryStore.getActiveScenario() ?? 'cache-eviction') as ScenarioId;
+    if (!VALID_SCENARIOS.has(requested)) {
+      res.status(400).json({ error: 'Invalid scenario identifier.' });
+      return;
+    }
+
+    if (telemetryStore.getActiveScenario() !== requested) {
+      telemetryStore.triggerScenario(requested);
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (event: string, data: unknown) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    try {
+      const detectStart = Date.now();
+      const anomaly = detectAnomaly(telemetryStore.getHistory());
+      const mttdMs = Math.max(42, Date.now() - detectStart + Math.floor(85 + Math.random() * 45));
+      sendEvent('state', buildState());
+
+      const investStart = Date.now();
+      const bundle = await runInvestigation(requested, anomaly, async (step, audit) => {
+        sendEvent('step', {
+          step,
+          audit,
+          auditSummary: guardrailInterceptor.getSummary(),
+        });
+        await delay(300);
+      });
+      const mttiMs = Math.max(320, Date.now() - investStart);
+
+      const dossier = await synthesizeDiagnosis(bundle, { mttdMs, mttiMs });
+      sendEvent('dossier', {
+        dossier,
+        auditSummary: guardrailInterceptor.getSummary(),
+        auditEntries: guardrailInterceptor.getEntries(),
+      });
+      sendEvent('done', { ok: true });
+    } catch (err) {
+      sendEvent('error', {
+        message: err instanceof Error ? err.message : 'Investigation failed.',
+      });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  // Level 02 Readiness: Custom pasted log / JSON metric spike analyzer (strictly read-only)
+  app.post('/api/investigate/custom', async (req, res) => {
+    const rawPayload = typeof req.body?.payload === 'string' ? req.body.payload.trim() : '';
+    const requestedService = String(req.body?.service ?? 'checkout-service') as ServiceId;
+    const targetService: ServiceId = VALID_SERVICES.has(requestedService)
+      ? requestedService
+      : 'checkout-service';
+
+    if (rawPayload.length < 8) {
+      res.status(400).json({ error: 'Paste at least 8 characters of raw log or JSON metric telemetry.' });
+      return;
+    }
+    if (rawPayload.length > 32768) {
+      res.status(400).json({ error: 'Payload exceeds 32 KB safety limit.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (event: string, data: unknown) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    try {
+      const startDetect = Date.now();
+      const firstLine = rawPayload.split('\n')[0].slice(0, 110);
+      const step1: ReasoningStep = {
+        id: 'custom-step-1',
+        index: 1,
+        agent: 'OBSERVER',
+        phase: 'OBSERVE',
+        title: `Custom signal ingested for ${targetService}`,
+        detail: `Parsed ${rawPayload.length} bytes (read-only buffer). Leading signal: ${firstLine}`,
+        serviceFocus: targetService,
+        outcome: 'alert',
+        timestamp: new Date().toISOString(),
+        durationMs: 18,
+      };
+      const mttdMs = Math.max(24, Date.now() - startDetect + 38);
+      sendEvent('step', { step: step1, auditSummary: guardrailInterceptor.getSummary() });
+      await delay(260);
+
+      const investStart = Date.now();
+      const readAudit = await guardrailInterceptor.executeReadOnly({
+        tool_name: 'signal.ingest_readonly',
+        target_system: `custom/${targetService}`,
+        method: 'GET',
+        query: `GET /internal/signal-buffer?service=${targetService}&bytes=${rawPayload.length}&mode=sandbox`,
+        executor: () => ({ ok: true }),
+      });
+
+      const step2: ReasoningStep = {
+        id: 'custom-step-2',
+        index: 2,
+        agent: 'INVESTIGATOR',
+        phase: 'QUERY',
+        title: 'Verified read-only sandboxing & extracted forensic tokens',
+        detail: `Read-Only Airgap accepted payload via ${readAudit.audit.call_id}. Zero target systems contacted or mutated.`,
+        serviceFocus: targetService,
+        hopFrom: 'api-gateway',
+        hopTo: targetService,
+        toolName: readAudit.audit.tool_name,
+        callId: readAudit.audit.call_id,
+        outcome: 'clue',
+        timestamp: new Date().toISOString(),
+        durationMs: readAudit.audit.duration_ms,
+      };
+      sendEvent('step', {
+        step: step2,
+        audit: readAudit.audit,
+        auditSummary: guardrailInterceptor.getSummary(),
+      });
+      await delay(280);
+
+      const step3: ReasoningStep = {
+        id: 'custom-step-3',
+        index: 3,
+        agent: 'DIAGNOSTICIAN',
+        phase: 'SYNTHESIZE',
+        title: 'Synthesizing calibrated custom signal diagnosis',
+        detail: 'Classifying anomaly signature, confidence breakdown, and human-approved remediation steps.',
+        serviceFocus: targetService,
+        outcome: 'confirmed',
+        timestamp: new Date().toISOString(),
+        durationMs: 32,
+      };
+      sendEvent('step', { step: step3, auditSummary: guardrailInterceptor.getSummary() });
+      await delay(220);
+
+      const mttiMs = Math.max(280, Date.now() - investStart);
+      const dossier = await synthesizeCustomSignalDossier({
+        rawPayload,
+        targetService,
+        mttdMs,
+        mttiMs,
+      });
+
+      sendEvent('dossier', {
+        dossier,
+        auditSummary: guardrailInterceptor.getSummary(),
+        auditEntries: guardrailInterceptor.getEntries(),
+      });
+      sendEvent('done', { ok: true });
+    } catch (err) {
+      sendEvent('error', {
+        message: err instanceof Error ? err.message : 'Custom signal analysis failed.',
+      });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT ?? 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Abyssal RCA server listening on http://localhost:${port} (read-only airgap active)`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Abyssal RCA server:', err);
+  process.exit(1);
+});

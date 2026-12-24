@@ -1,0 +1,6 @@
+{
+  "name": "Abyssal RCA",
+  "description": "Autonomous, strictly read-only AI Root Cause Analysis agent with bioluminescent sonar topology, rolling Z-score anomaly detection, and tamper-evident audit trails.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,133 @@
+{
+  "incident_id": "INC-2026-001",
+  "scenario_id": "unindexed-query",
+  "scenario_title": "Unindexed Query Deployment -> PostgreSQL Connection Pool Exhaustion",
+  "generated_at": "2026-12-22T01:00:00.000Z",
+  "severity": "CRITICAL",
+  "synthesis_engine": "deterministic-forensic",
+  "mttd_ms": 112,
+  "mtti_ms": 2840,
+  "what": "PostgreSQL connection pool hit 100% saturation (200/200 active slots), causing 14.8% HTTP 503 failures and 2,640 ms p99 checkout latency.",
+  "where": {
+    "service": "postgres-primary",
+    "endpoint_or_table": "public.orders (LOWER(customer_email)) via POST /api/v2/checkout",
+    "pod": "pg-primary-0",
+    "region": "us-east-1c"
+  },
+  "why": "Deployment v4.18.2 (commit 9f3a2e7d) replaced an indexed user_id lookup with SELECT * FROM orders WHERE LOWER(customer_email) = LOWER($1). Because no functional B-tree index exists on LOWER(customer_email), PostgreSQL fell back to full sequential scans over 14.2M rows (2,144 ms each), pinning all 200 connection slots.",
+  "confidence_score": 97,
+  "confidence_breakdown": [
+    {
+      "label": "Metric-log timestamp lock",
+      "points": 40,
+      "maxPoints": 40,
+      "rationale": "pg_stat_activity hit 200/200 slots immediately as Seq Scan warnings began on public.orders.",
+      "verified": true
+    },
+    {
+      "label": "Commit diff correlation",
+      "points": 35,
+      "maxPoints": 35,
+      "rationale": "Commit 9f3a2e7d directly introduced the unindexed LOWER(customer_email) predicate.",
+      "verified": true
+    },
+    {
+      "label": "Trace bottleneck confirmation",
+      "points": 19,
+      "maxPoints": 20,
+      "rationale": "Trace tr-94f2b0c2 confirms 2,180 ms spent inside Seq Scan orders.",
+      "verified": true
+    },
+    {
+      "label": "Red-herring elimination",
+      "points": 3,
+      "maxPoints": 5,
+      "rationale": "auth-service nominal at 25 ms p99; upstream load unchanged.",
+      "verified": true
+    }
+  ],
+  "evidence_pins": [
+    {
+      "id": "pin-log-u2",
+      "type": "LOG",
+      "label": "postgres-primary WARN",
+      "reference": "tr-94f2b09a",
+      "service": "postgres-primary",
+      "timestamp": "2026-12-22T00:59:18.800Z",
+      "excerpt": "EXPLAIN Seq Scan on orders (cost=0.00..418920.00 rows=14200000) filter=(customer_email = $1) exec=2144ms"
+    },
+    {
+      "id": "pin-log-u3",
+      "type": "LOG",
+      "label": "postgres-primary ERROR",
+      "reference": "tr-94f2b09a",
+      "service": "postgres-primary",
+      "timestamp": "2026-12-22T00:59:21.400Z",
+      "excerpt": "FATAL: remaining connection slots are reserved for non-replication superuser connections (active=200/200)"
+    },
+    {
+      "id": "pin-trace-1",
+      "type": "TRACE",
+      "label": "Critical span postgres-primary",
+      "reference": "tr-94f2b0c2",
+      "service": "postgres-primary",
+      "timestamp": "2026-12-22T00:59:23.300Z",
+      "excerpt": "Seq Scan orders took 2180 ms (TIMEOUT) — No index on LOWER(customer_email)."
+    },
+    {
+      "id": "pin-commit-1",
+      "type": "COMMIT",
+      "label": "Commit 9f3a2e7d",
+      "reference": "acme/checkout-service",
+      "service": "checkout-service",
+      "timestamp": "2026-12-22T00:54:00.000Z",
+      "excerpt": "feat(orders): add email lookup filter to active checkout history (v4.18.2) by s.lin@orders-team."
+    }
+  ],
+  "ruled_out": [
+    {
+      "service": "auth-service",
+      "hypothesis": "Token validation bottleneck at edge ingress",
+      "reason": "p99 stayed flat at 24–26 ms with 0.04% error rate and 99.1% JWT cache hits."
+    }
+  ],
+  "remediation_steps": [
+    {
+      "priority": "IMMEDIATE",
+      "action": "Roll back checkout-service release v4.18.2 (commit 9f3a2e7d) to restore indexed user_id queries.",
+      "expected_impact": "Releases 130+ blocked connection slots within 30 seconds.",
+      "requires_human_approval": true
+    },
+    {
+      "priority": "SHORT_TERM",
+      "action": "Create concurrent functional index: CREATE INDEX CONCURRENTLY idx_orders_lower_email ON orders (LOWER(customer_email));",
+      "expected_impact": "Drops lookup latency from 2,144 ms to under 4 ms once re-enabled.",
+      "requires_human_approval": true
+    },
+    {
+      "priority": "PREVENTIVE",
+      "action": "Require EXPLAIN plan regression checks in CI for ORM/SQL changes targeting tables > 1M rows.",
+      "expected_impact": "Catches accidental sequential scans before production deployment.",
+      "requires_human_approval": true
+    }
+  ],
+  "commit_diff": {
+    "commitHash": "9f3a2e7d",
+    "author": "s.lin@orders-team",
+    "timestamp": "2026-12-22T00:54:00.000Z",
+    "service": "checkout-service",
+    "repo": "acme/checkout-service",
+    "message": "feat(orders): add email lookup filter to active checkout history (v4.18.2)",
+    "filesChanged": 3,
+    "correlated": true,
+    "diff": "--- a/src/repositories/orderRepository.ts\n+++ b/src/repositories/orderRepository.ts\n@@ -41,5 +41,6 @@ export async function findActiveOrders(userId: string, email: string) {\n   return db.query(\n-    \"SELECT id, total_cents, status FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20\",\n-    [userId]\n+    \"SELECT * FROM orders WHERE LOWER(customer_email) = LOWER($1) ORDER BY created_at DESC\",\n+    [email]\n   );\n }"
+  },
+  "read_only_guarantee": {
+    "mode": "READ_ONLY",
+    "total_tool_calls": 8,
+    "mutations_executed": 0,
+    "mutations_blocked": 0,
+    "hash_chain_valid": true,
+    "audit_head_hash": "a91f4c7d82e3b016"
+  }
+}
