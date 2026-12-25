@@ -146,6 +146,12 @@ export function ForensicDossier({ dossier, isInvestigating }: ForensicDossierPro
                 <span className="text-[#D4FF00]">Custom Payload</span>
               </>
             )}
+            {dossier.partial_telemetry && (
+              <>
+                <span className="text-[#2D4A36]" aria-hidden="true">·</span>
+                <span className="text-[#FFB703]">Partial/Noisy Data (Uncertainty Adjusted)</span>
+              </>
+            )}
           </div>
           <h2 className="mt-1 text-base font-bold tracking-tight text-[#E6F8EC]">
             {dossier.scenario_title}

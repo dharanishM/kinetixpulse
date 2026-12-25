@@ -157,6 +157,30 @@ class ReadOnlyGuardrailInterceptor {
     return { data: result, audit: entry };
   }
 
+  public recordHumanDecision(params: {
+    incidentId: string;
+    decision: 'APPROVE' | 'REJECT';
+    approverName: string;
+    notes: string;
+  }): AuditEntry {
+    const label =
+      params.decision === 'APPROVE'
+        ? 'APPROVED_FOR_MANUAL_HANDOFF'
+        : 'REJECTED_REANALYSIS_REQUESTED';
+    return this.appendEntry({
+      call_id: this.nextCallId(),
+      tool_name: 'human_gate.sign_off',
+      target_system: `approval/${params.incidentId}`,
+      query: `GATE_DECISION=${label} approver="${params.approverName}" automated_execution=false note="${params.notes.slice(0, 140)}"`,
+      method: 'GET',
+      mode: 'READ_ONLY',
+      timestamp: new Date().toISOString(),
+      duration_ms: 2,
+      verified: true,
+      blocked: false,
+    });
+  }
+
   public getEntries(): AuditEntry[] {
     return [...this.chain].reverse();
   }

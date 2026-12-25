@@ -166,6 +166,56 @@ export interface EvidencePin {
   excerpt: string;
 }
 
+export type RiskLevel = 'LOW RISK' | 'MEDIUM RISK' | 'HIGH RISK';
+
+export type HumanApprovalStatus =
+  | 'STOPPED_AT_HUMAN_APPROVAL_GATE'
+  | 'APPROVED_FOR_MANUAL_HANDOFF'
+  | 'REJECTED_REANALYSIS_REQUESTED';
+
+export interface ApprovalRecord {
+  status: HumanApprovalStatus;
+  approver_name: string | null;
+  reviewer_notes: string | null;
+  decided_at: string | null;
+  decision_hash: string | null;
+  automated_execution: false;
+  rejection_reason?: string | null;
+}
+
+export interface Level2ApprovalPackage {
+  proposed_remediation: {
+    summary: string;
+    target_system: string;
+    draft_type: 'YAML' | 'SQL' | 'CLI' | 'CONFIG';
+    draft_artifact: string;
+    stamp: 'PROPOSAL ONLY — ZERO MUTATIONS APPLIED';
+    executed: false;
+  };
+  impact_analysis: {
+    expected_user_impact: string;
+    latency_recovery_estimate: string;
+    error_rate_recovery_estimate: string;
+    blast_radius_services: ServiceId[];
+    estimated_recovery_window: string;
+  };
+  risk_assessment: {
+    level: RiskLevel;
+    side_effects: string[];
+    downstream_dependencies: ServiceId[];
+    uncertainty_note: string | null;
+  };
+  validation_approach: {
+    health_checks: string[];
+    metrics_to_watch: string[];
+    readonly_queries: string[];
+  };
+  rollback_considerations: {
+    failure_triggers: string[];
+    steps: string[];
+  };
+}
+
 export interface RCADossier {
   incident_id: string;
   scenario_id: ScenarioId | 'custom-signal';
@@ -173,6 +223,8 @@ export interface RCADossier {
   generated_at: string;
   severity: 'CRITICAL' | 'HIGH';
   synthesis_engine: 'gemini-helium' | 'deterministic-forensic';
+  read_only: true;
+  partial_telemetry?: boolean;
   mttd_ms: number;
   mtti_ms: number;
   custom_input?: boolean;
@@ -210,6 +262,8 @@ export interface RCADossier {
     hash_chain_valid: boolean;
     audit_head_hash: string;
   };
+  approval_package: Level2ApprovalPackage;
+  human_approval: ApprovalRecord;
 }
 
 export interface ScenarioMetadata {

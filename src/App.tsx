@@ -1,5 +1,7 @@
+import { ShieldCheck } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  ApprovalRecord,
   AuditEntry,
   RCADossier,
   ReasoningStep,
@@ -8,9 +10,13 @@ import type {
   TelemetryStateResponse,
 } from '../shared/types.ts';
 import { CustomSignalModal } from './components/CustomSignalModal.tsx';
+import { DEMO_CHECKPOINTS, DemoWalkthrough } from './components/DemoWalkthrough.tsx';
 import { EvidenceInspector, type InspectorTab } from './components/EvidenceInspector.tsx';
 import { ForensicDossier } from './components/ForensicDossier.tsx';
+import { PipelineTracker } from './components/PipelineTracker.tsx';
+import { PolicyGuardrailModal } from './components/PolicyGuardrailModal.tsx';
 import { ReasoningTrace } from './components/ReasoningTrace.tsx';
+import { RemediationApprovalGate } from './components/RemediationApprovalGate.tsx';
 import { SonarHeader } from './components/SonarHeader.tsx';
 import { TelemetryCharts } from './components/TelemetryCharts.tsx';
 import { TopologyRadar } from './components/TopologyRadar.tsx';
@@ -18,7 +24,9 @@ import { TopologyRadar } from './components/TopologyRadar.tsx';
 export default function App() {
   const [telemetry, setTelemetry] = useState<TelemetryStateResponse | null>(null);
   const [selectedScenario, setSelectedScenario] = useState<ScenarioId>('cache-eviction');
+  const [partialTelemetry, setPartialTelemetry] = useState(false);
   const [isInvestigating, setIsInvestigating] = useState(false);
+  const [pipelineStage, setPipelineStage] = useState<number>(0);
   const [steps, setSteps] = useState<ReasoningStep[]>([]);
   const [dossier, setDossier] = useState<RCADossier | null>(null);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
@@ -28,12 +36,16 @@ export default function App() {
   const [ruledOutServices, setRuledOutServices] = useState<ServiceId[]>([]);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('logs');
   const [isTestingGuardrail, setIsTestingGuardrail] = useState(false);
+  const [isSubmittingDecision, setIsSubmittingDecision] = useState(false);
   const [lastGuardrailAlert, setLastGuardrailAlert] = useState<{
     blocked: boolean;
     message: string;
     callId: string;
   } | null>(null);
   const [customModalOpen, setCustomModalOpen] = useState(false);
+  const [policyModalOpen, setPolicyModalOpen] = useState(false);
+  const [demoModeOpen, setDemoModeOpen] = useState(false);
+  const [demoStepIndex, setDemoStepIndex] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -101,7 +113,9 @@ export default function App() {
         const eventName = eventLine.slice(6).trim();
         const payload = JSON.parse(dataLine.slice(5).trim());
 
-        if (eventName === 'state') {
+        if (eventName === 'stage') {
+          setPipelineStage(Number((payload as { stage?: number }).stage ?? 0));
+        } else if (eventName === 'state') {
           setTelemetry(payload as TelemetryStateResponse);
         } else if (eventName === 'step') {
           const { step, audit, auditSummary } = payload as {
@@ -133,6 +147,7 @@ export default function App() {
           };
           setDossier(finalDossier);
           setAuditEntries(entries);
+          setPipelineStage(5);
           setActiveNodeId(finalDossier.where.service);
           setActiveHop(null);
           setTelemetry((prev) => (prev ? { ...prev, auditSummary } : prev));
@@ -143,7 +158,7 @@ export default function App() {
     }
   };
 
-  const handleTriggerAnomaly = async () => {
+  const runScenarioInvestigation = async (overridePartial?: boolean) => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -151,6 +166,7 @@ export default function App() {
     setErrorMsg(null);
     setLastGuardrailAlert(null);
     setIsInvestigating(true);
+    setPipelineStage(1);
     setSteps([]);
     setDossier(null);
     setRuledOutServices([]);
@@ -174,7 +190,10 @@ export default function App() {
       const streamRes = await fetch('/api/investigate/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scenario: selectedScenario }),
+        body: JSON.stringify({
+          scenario: selectedScenario,
+          partialTelemetry: overridePartial ?? partialTelemetry,
+        }),
         signal: controller.signal,
       });
       if (!streamRes.ok) {
@@ -190,6 +209,10 @@ export default function App() {
     }
   };
 
+  const handleTriggerAnomaly = () => {
+    void runScenarioInvestigation();
+  };
+
   const handleAnalyzeCustomSignal = async (payload: string, service: ServiceId) => {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -199,6 +222,7 @@ export default function App() {
     setErrorMsg(null);
     setLastGuardrailAlert(null);
     setIsInvestigating(true);
+    setPipelineStage(1);
     setSteps([]);
     setDossier(null);
     setRuledOutServices([]);
@@ -228,9 +252,57 @@ export default function App() {
     }
   };
 
+  const handleApprovalDecision = async (
+    decision: 'APPROVE' | 'REJECT',
+    approverName: string,
+    reviewerNotes: string,
+  ) => {
+    if (!dossier) return;
+    setIsSubmittingDecision(true);
+    setErrorMsg(null);
+
+    try {
+      const res = await fetch('/api/approval/decision', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          incidentId: dossier.incident_id,
+          decision,
+          approverName,
+          reviewerNotes,
+        }),
+      });
+      const body = (await res.json()) as {
+        error?: string;
+        approval: ApprovalRecord;
+        auditSummary: TelemetryStateResponse['auditSummary'];
+        auditEntries: AuditEntry[];
+      };
+      if (!res.ok) {
+        throw new Error(body.error || 'Failed to record approval gate decision.');
+      }
+
+      setAuditEntries(body.auditEntries);
+      setTelemetry((prev) => (prev ? { ...prev, auditSummary: body.auditSummary } : prev));
+      setDossier((prev) => (prev ? { ...prev, human_approval: body.approval } : prev));
+
+      if (decision === 'REJECT') {
+        // Trigger deeper re-analysis cleanly after recording the rejection in the audit log
+        window.setTimeout(() => {
+          void runScenarioInvestigation(false);
+        }, 450);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Approval gate submission failed.');
+    } finally {
+      setIsSubmittingDecision(false);
+    }
+  };
+
   const handleResetBaseline = async () => {
     abortRef.current?.abort();
     setIsInvestigating(false);
+    setPipelineStage(0);
     setSteps([]);
     setDossier(null);
     setActiveNodeId(null);
@@ -293,6 +365,28 @@ export default function App() {
     }
   };
 
+  const handleToggleDemoMode = () => {
+    setDemoModeOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setDemoStepIndex(0);
+        const target = DEMO_CHECKPOINTS[0]?.targetId;
+        if (target) {
+          document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleChangeDemoStep = (nextIndex: number) => {
+    setDemoStepIndex(nextIndex);
+    const target = DEMO_CHECKPOINTS[nextIndex]?.targetId;
+    if (target) {
+      document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
   const handleOpenAudit = () => {
     setInspectorTab('audit');
     document.getElementById('evidence-inspector')?.scrollIntoView({
@@ -323,11 +417,15 @@ export default function App() {
           scenarios={telemetry.scenarios}
           selectedScenario={selectedScenario}
           onSelectScenario={setSelectedScenario}
+          partialTelemetry={partialTelemetry}
+          onTogglePartialTelemetry={() => setPartialTelemetry((prev) => !prev)}
           onTriggerAnomaly={handleTriggerAnomaly}
           onResetBaseline={handleResetBaseline}
           onOpenAudit={handleOpenAudit}
           onOpenCustomSignal={() => setCustomModalOpen(true)}
           onTestGuardrail={() => handleTestFirewallCommand()}
+          demoModeOpen={demoModeOpen}
+          onToggleDemoMode={handleToggleDemoMode}
           isTestingGuardrail={isTestingGuardrail}
           auditSummary={telemetry.auditSummary}
           llmProviderAvailable={telemetry.llmProviderAvailable}
@@ -339,6 +437,44 @@ export default function App() {
               {errorMsg}
             </div>
           )}
+
+          {/* Visual 5-Stage Agent Pipeline Tracker */}
+          <div id="pipeline-and-telemetry" className="space-y-2.5">
+            <PipelineTracker
+              currentStage={pipelineStage}
+              isRunning={isInvestigating}
+              approvalStatus={dossier?.human_approval.status ?? null}
+            />
+
+            {/* Live Read-Only Execution & Policy Guardrail Banner */}
+            <button
+              type="button"
+              onClick={() => setPolicyModalOpen(true)}
+              className="flex w-full flex-wrap items-center justify-between gap-2 rounded-md border border-[#00FF66]/25 bg-[#061209]/85 px-4 py-2 text-left font-mono text-[11px] transition-colors hover:border-[#00FF66]/55 hover:bg-[#081a0d] cursor-pointer"
+            >
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span className="flex items-center gap-1.5 font-semibold text-[#00FF66]">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                  Policy Guardrails:
+                </span>
+                <span className="text-[#C3E6CE]">
+                  Writes <strong className="text-[#00FF66]">BLOCKED</strong>
+                </span>
+                <span className="text-[#C3E6CE]">
+                  Auto-Exec <strong className="text-[#FFB703]">DISABLED</strong>
+                </span>
+                <span className="text-[#C3E6CE]">
+                  Grounding <strong className="text-[#00FF66]">VERIFIED</strong>
+                </span>
+                <span className="text-[#C3E6CE]">
+                  Calibration <strong className="text-[#D4FF00]">ACTIVE</strong>
+                </span>
+              </div>
+              <span className="text-[10.5px] font-medium text-[#00FF66] underline underline-offset-2 whitespace-nowrap">
+                Inspect Policies
+              </span>
+            </button>
+          </div>
 
           {/* Row 1: Topology Blast-Radius Radar + Live Telemetry Charts */}
           <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
@@ -359,8 +495,8 @@ export default function App() {
             </div>
           </div>
 
-          {/* Row 2: Live Reasoning Trace + Forensic Diagnosis Dossier */}
-          <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
+          {/* Row 2: Live Reasoning Trace + Level 1 Diagnosis Dossier */}
+          <div id="level-1-diagnosis" className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
             <div className="lg:col-span-5">
               <ReasoningTrace steps={steps} isInvestigating={isInvestigating} />
             </div>
@@ -369,7 +505,18 @@ export default function App() {
             </div>
           </div>
 
-          {/* Row 3: Tabbed Evidence, Git Diff & Interactive Firewall Audit Inspector */}
+          {/* Row 3: Level 2 Remediation Recommendation & Mandatory Human Approval Gate */}
+          <RemediationApprovalGate
+            dossier={dossier}
+            nodes={telemetry.nodes}
+            edges={telemetry.edges}
+            onInspectService={handleSelectTopologyNode}
+            isSubmittingDecision={isSubmittingDecision}
+            onApprove={(name, notes) => handleApprovalDecision('APPROVE', name, notes)}
+            onReject={(name, notes) => handleApprovalDecision('REJECT', name, notes)}
+          />
+
+          {/* Row 4: Tabbed Evidence, Git Diff & Interactive Firewall Audit Inspector */}
           <EvidenceInspector
             activeTab={inspectorTab}
             onTabChange={setInspectorTab}
@@ -392,6 +539,22 @@ export default function App() {
         onClose={() => setCustomModalOpen(false)}
         onSubmit={handleAnalyzeCustomSignal}
         isAnalyzing={isInvestigating}
+      />
+
+      <PolicyGuardrailModal
+        open={policyModalOpen}
+        onClose={() => setPolicyModalOpen(false)}
+        onOpenAudit={handleOpenAudit}
+        auditSummary={telemetry.auditSummary}
+        partialTelemetry={partialTelemetry}
+        approvalLocked={dossier?.human_approval.status !== 'APPROVED_FOR_MANUAL_HANDOFF'}
+      />
+
+      <DemoWalkthrough
+        open={demoModeOpen}
+        stepIndex={demoStepIndex}
+        onChangeStep={handleChangeDemoStep}
+        onClose={() => setDemoModeOpen(false)}
       />
     </div>
   );

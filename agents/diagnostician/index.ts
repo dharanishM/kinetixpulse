@@ -2,7 +2,9 @@ import { GoogleGenAI } from '@google/genai';
 import type {
   ConfidenceFactor,
   EvidencePin,
+  Level2ApprovalPackage,
   RCADossier,
+  RiskLevel,
   ScenarioId,
   ServiceId,
 } from '../../shared/types.ts';
@@ -268,10 +270,251 @@ function buildEvidencePins(bundle: InvestigationBundle): EvidencePin[] {
   return pins;
 }
 
+function buildLevel2ApprovalPackage(
+  scenario: ScenarioId | 'custom-signal',
+  targetService: ServiceId,
+  partialTelemetry: boolean,
+): Level2ApprovalPackage {
+  const uncertaintyNote = partialTelemetry
+    ? 'Elevated uncertainty: telemetry window contains partial/noisy sampling gaps (missing trace spans and/or commit correlation). Human operator should verify live replica metrics before applying any change.'
+    : null;
+
+  if (scenario === 'cache-eviction') {
+    const riskLevel: RiskLevel = partialTelemetry ? 'HIGH RISK' : 'MEDIUM RISK';
+    return {
+      proposed_remediation: {
+        summary: 'Revert Redis cache config commit c84d9f1a to restore 16 GiB ceiling, volatile-lru eviction policy, and 3600s default TTL.',
+        target_system: 'checkout-service · deploy/prod/redis-cache.yaml',
+        draft_type: 'YAML',
+        draft_artifact: `# PROPOSAL ONLY — DO NOT AUTO-EXECUTE
+# Target repo: acme/checkout-config (revert c84d9f1a)
+cache:
+  maxmemory: "16gb"
+  maxmemoryPolicy: "volatile-lru"
+  defaultTtlSeconds: 3600
+  singleFlightCoalescing: true`,
+        stamp: 'PROPOSAL ONLY — ZERO MUTATIONS APPLIED',
+        executed: false,
+      },
+      impact_analysis: {
+        expected_user_impact: 'Eliminates intermittent 504 cart pricing errors and stabilizes checkout page loads for affected sessions.',
+        latency_recovery_estimate: '1,482 ms → ~98 ms p99 (-93%)',
+        error_rate_recovery_estimate: '8.64% → <0.30% 5xx (-96%)',
+        blast_radius_services: ['api-gateway', 'checkout-service', 'postgres-primary'],
+        estimated_recovery_window: '90–120 seconds after manual rollout',
+      },
+      risk_assessment: {
+        level: riskLevel,
+        side_effects: [
+          'Restoring maxmemory from 4gb to 16gb increases Redis node memory bill/allocation.',
+          'Brief cache warm-up wave during first 60s before hit ratio stabilizes above 92%.',
+        ],
+        downstream_dependencies: ['checkout-service', 'postgres-primary', 'api-gateway'],
+        uncertainty_note: uncertaintyNote,
+      },
+      validation_approach: {
+        health_checks: [
+          'Confirm redis_evicted_keys_total rate falls below 25/min for 3 consecutive minutes.',
+          'Verify GET /api/v2/cart/pricing HTTP 504 count returns to 0 on api-gateway.',
+        ],
+        metrics_to_watch: ['redis_keyspace_hits / misses ratio (> 92%)', 'api-gateway p99 latency (< 160 ms)', 'postgres-primary read QPS (< 1,500/s)'],
+        readonly_queries: [
+          'GET /api/v1/query?query=rate(redis_evicted_keys_total[5m])',
+          'GET /api/v1/query?query=histogram_quantile(0.99,rate(http_request_duration_seconds_bucket{service="checkout-service"}[5m]))',
+          "SELECT datname, numbackends, xact_commit FROM pg_stat_database WHERE datname='orders_prod';",
+        ],
+      },
+      rollback_considerations: {
+        failure_triggers: [
+          'Redis memory utilization exceeds 92% with OOM killer alerts.',
+          'API p99 latency fails to drop below 400 ms within 5 minutes of config apply.',
+        ],
+        steps: [
+          'Re-apply previous manifest revision via GitOps PR (keep maxmemoryPolicy=volatile-lru to prevent eviction storms).',
+          'Scale checkout-service read replicas horizontally by +2 pods to absorb fallback read traffic.',
+          'Notify on-call DBA before re-enabling aggressive TTL reductions.',
+        ],
+      },
+    };
+  }
+
+  if (scenario === 'unindexed-query') {
+    return {
+      proposed_remediation: {
+        summary: 'Roll back checkout-service release v4.18.2 (commit 9f3a2e7d) immediately, then add a concurrent functional index on LOWER(customer_email) before re-deploying.',
+        target_system: 'checkout-service (v4.18.2) & postgres-primary (public.orders)',
+        draft_type: 'SQL',
+        draft_artifact: `-- PROPOSAL ONLY — HUMAN EXECUTION REQUIRED
+-- Step 1 (Immediate): git revert 9f3a2e7d && redeploy checkout-service v4.18.1
+-- Step 2 (Follow-up on maintenance window):
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_lower_email
+  ON public.orders (LOWER(customer_email));`,
+        stamp: 'PROPOSAL ONLY — ZERO MUTATIONS APPLIED',
+        executed: false,
+      },
+      impact_analysis: {
+        expected_user_impact: 'Immediately restores checkout submissions and eliminates 503 connection-pool timeouts.',
+        latency_recovery_estimate: '2,640 ms → ~104 ms p99 (-96%)',
+        error_rate_recovery_estimate: '14.8% → <0.25% 5xx (-98%)',
+        blast_radius_services: ['api-gateway', 'checkout-service', 'payment-worker', 'postgres-primary'],
+        estimated_recovery_window: '30–60 seconds after rollback of v4.18.2',
+      },
+      risk_assessment: {
+        level: 'HIGH RISK',
+        side_effects: [
+          'Rolling back v4.18.2 temporarily removes the email lookup filter from active checkout history.',
+          'Building a concurrent B-tree index over 14.2M rows adds temporary disk I/O pressure (~8–12 min).',
+        ],
+        downstream_dependencies: ['postgres-primary', 'checkout-service', 'payment-worker', 'api-gateway'],
+        uncertainty_note: uncertaintyNote,
+      },
+      validation_approach: {
+        health_checks: [
+          'Confirm pg_stat_activity active connections drop below 80/200 within 60 seconds.',
+          'Verify EXPLAIN plan uses Index Scan on idx_orders_lower_email before re-enabling email filter.',
+        ],
+        metrics_to_watch: ['pg_pool_utilization (< 50%)', 'seq_scan_rate on public.orders (~0/min)', 'POST /api/v2/checkout 503 rate (0%)'],
+        readonly_queries: [
+          "SELECT state, wait_event, count(*) FROM pg_stat_activity WHERE datname = 'orders_prod' GROUP BY state, wait_event;",
+          "EXPLAIN (COSTS ON) SELECT id FROM orders WHERE LOWER(customer_email) = LOWER('verify@example.com');",
+          'GET /api/v1/query?query=pg_stat_user_tables_seq_scan{relname="orders"}',
+        ],
+      },
+      rollback_considerations: {
+        failure_triggers: [
+          'Pool saturation persists > 85% for 2 minutes after rollback.',
+          'Index creation leaves an INVALID index entry or causes replication lag > 30s.',
+        ],
+        steps: [
+          'Inspect pg_index for indisvalid=false; if invalid, schedule DROP INDEX CONCURRENTLY idx_orders_lower_email during low traffic.',
+          'Keep email lookup feature flag disabled in checkout-service config.',
+          'Verify PgBouncer queue depth clears before re-running canary rollout.',
+        ],
+      },
+    };
+  }
+
+  if (scenario === 'payment-timeout') {
+    const riskLevel: RiskLevel = partialTelemetry ? 'HIGH RISK' : 'MEDIUM RISK';
+    return {
+      proposed_remediation: {
+        summary: 'Revert commit 5b7e81c4 on payment-worker to re-enable the circuit breaker, cap retries to 1, and restore exponential-jitter backoff.',
+        target_system: 'payment-worker · config/pspClient.ts',
+        draft_type: 'CONFIG',
+        draft_artifact: `// PROPOSAL ONLY — DO NOT AUTO-EXECUTE
+// Target repo: acme/payment-worker (revert 5b7e81c4)
+export const pspRetryConfig = {
+  maxRetries: 1,
+  backoffStrategy: "exponential-jitter",
+  timeoutMs: 1200,
+  circuitBreakerEnabled: true,
+};`,
+        stamp: 'PROPOSAL ONLY — ZERO MUTATIONS APPLIED',
+        executed: false,
+      },
+      impact_analysis: {
+        expected_user_impact: 'Stops self-inflicted retry amplification, freeing checkout worker threads so healthy authorizations proceed.',
+        latency_recovery_estimate: '3,120 ms → ~145 ms p99 (-95%)',
+        error_rate_recovery_estimate: '19.4% → <0.50% 5xx (-97%)',
+        blast_radius_services: ['api-gateway', 'checkout-service', 'payment-worker'],
+        estimated_recovery_window: '60 seconds after manual rollout',
+      },
+      risk_assessment: {
+        level: riskLevel,
+        side_effects: [
+          'Slightly higher rate of immediate soft-declines if the external PSP remains flaky during recovery.',
+          'Circuit breaker open state may momentarily reject new authorizations until half-open probe passes.',
+        ],
+        downstream_dependencies: ['payment-worker', 'checkout-service', 'api-gateway'],
+        uncertainty_note: uncertaintyNote,
+      },
+      validation_approach: {
+        health_checks: [
+          'Confirm payment-worker outbound RPS falls back near baseline (~290/s).',
+          'Confirm checkout-service queue_depth drops below 50/400.',
+        ],
+        metrics_to_watch: ['outbound_retry_rps (< 350/s)', 'psp_charge_intent p99 (< 250 ms)', 'circuit_breaker_state == CLOSED'],
+        readonly_queries: [
+          'GET /api/v1/query?query=rate(psp_outbound_requests_total{service="payment-worker"}[2m])',
+          'GET /api/v1/query?query=checkout_worker_queue_depth',
+          'GET /loki/api/v1/query_range?query={service="payment-worker"}|="circuit_breaker"&limit=20',
+        ],
+      },
+      rollback_considerations: {
+        failure_triggers: [
+          'Payment decline rate exceeds 5% after circuit breaker remains OPEN > 3 minutes.',
+          'Checkout queue depth trends upward again above 200/400.',
+        ],
+        steps: [
+          'Route non-urgent payment retries into the asynchronous dead-letter queue with idempotency keys.',
+          'Fail over payment-worker routing weight to the secondary PSP region (manual DNS/config change).',
+          'Audit unconfirmed charge intents before replaying queued items.',
+        ],
+      },
+    };
+  }
+
+  // Custom pasted signal package
+  const riskLevel: RiskLevel = partialTelemetry ? 'HIGH RISK' : 'MEDIUM RISK';
+  return {
+    proposed_remediation: {
+      summary: `Apply targeted read-verified mitigation on ${targetService} after confirming the pasted signal signature against live deployment history.`,
+      target_system: `${targetService} (custom signal scope)`,
+      draft_type: 'CLI',
+      draft_artifact: `# PROPOSAL ONLY — HUMAN REVIEW REQUIRED
+# 1. Verify active revision and recent diffs on ${targetService}
+# 2. If correlated with recent rollout, prepare manual revert PR
+# 3. Inspect container limits / upstream timeouts before scaling`,
+      stamp: 'PROPOSAL ONLY — ZERO MUTATIONS APPLIED',
+      executed: false,
+    },
+    impact_analysis: {
+      expected_user_impact: `Limits fault propagation originating inside ${targetService} while preserving healthy ingress traffic.`,
+      latency_recovery_estimate: 'Estimated -40% to -80% pending live baseline confirmation',
+      error_rate_recovery_estimate: 'Pending live telemetry correlation',
+      blast_radius_services: ['api-gateway', targetService],
+      estimated_recovery_window: '2–5 minutes after operator approval & manual apply',
+    },
+    risk_assessment: {
+      level: riskLevel,
+      side_effects: [
+        'Custom pasted payloads lack full multi-node trace context, so unmodeled downstream dependencies may exist.',
+        'Do not perform unverified restarts without checking active in-flight transactions.',
+      ],
+      downstream_dependencies: ['api-gateway', targetService],
+      uncertainty_note:
+        uncertaintyNote ??
+        'Derived from standalone pasted telemetry; validate against live cluster metrics prior to manual change.',
+    },
+    validation_approach: {
+      health_checks: [
+        `Check readiness probes and recent error-rate curve for ${targetService}.`,
+        'Confirm zero new regression alerts across upstream api-gateway.',
+      ],
+      metrics_to_watch: [`${targetService} p99 latency`, `${targetService} 5xx error rate`, 'cpu/memory saturation'],
+      readonly_queries: [
+        `GET /api/v1/query?service=${targetService}&window=5m`,
+        `GET /loki/api/v1/query_range?query={service="${targetService}"}&limit=50`,
+      ],
+    },
+    rollback_considerations: {
+      failure_triggers: [
+        'Error rate increases by > 1% or p99 latency rises > 25% over pre-change snapshot.',
+      ],
+      steps: [
+        `Revert manual config change applied to ${targetService}.`,
+        'Capture fresh log/trace bundle and re-run Abyssal RCA for deeper inspection.',
+      ],
+    },
+  };
+}
+
 export async function synthesizeDiagnosis(
   bundle: InvestigationBundle,
   timings?: { mttdMs: number; mttiMs: number },
+  options?: { partialTelemetry?: boolean },
 ): Promise<RCADossier> {
+  const partialTelemetry = Boolean(options?.partialTelemetry);
   const scenarioMeta = SCENARIOS.find((s) => s.id === bundle.scenario) ?? SCENARIOS[0];
   const fallback = buildDeterministicNarrative(bundle.scenario);
   let narrative = fallback;
@@ -342,11 +585,37 @@ export async function synthesizeDiagnosis(
     }
   }
 
+  // Apply calibrated uncertainty adjustment when telemetry is partial/noisy
+  const calibratedBreakdown: ConfidenceFactor[] = partialTelemetry
+    ? narrative.confidenceBreakdown.map((factor, idx) => {
+        if (idx === 0) {
+          return {
+            ...factor,
+            points: Math.max(18, factor.points - 14),
+            rationale: `Partial sampling gap detected in metric-log window — ${factor.rationale}`,
+            verified: false,
+          };
+        }
+        if (idx === 2) {
+          return {
+            ...factor,
+            points: Math.max(6, factor.points - 12),
+            rationale: 'Noisy/missing distributed trace spans lowered confirmation strength.',
+            verified: false,
+          };
+        }
+        return {
+          ...factor,
+          points: Math.max(2, factor.points - 8),
+        };
+      })
+    : narrative.confidenceBreakdown;
+
   const confidenceScore = Math.min(
     100,
     Math.max(
       0,
-      narrative.confidenceBreakdown.reduce((sum, factor) => sum + factor.points, 0),
+      calibratedBreakdown.reduce((sum, factor) => sum + factor.points, 0),
     ),
   );
 
@@ -362,13 +631,17 @@ export async function synthesizeDiagnosis(
     generated_at: new Date().toISOString(),
     severity: narrative.severity,
     synthesis_engine: synthesisEngine,
+    read_only: true,
+    partial_telemetry: partialTelemetry,
     mttd_ms: mttdMs,
     mtti_ms: mttiMs,
     what: narrative.what,
     where: narrative.where,
-    why: narrative.why,
+    why: partialTelemetry
+      ? `${narrative.why} (Note: Partial/noisy telemetry lowered automated certainty to ${confidenceScore}%; manual verification required.)`
+      : narrative.why,
     confidence_score: confidenceScore,
-    confidence_breakdown: narrative.confidenceBreakdown,
+    confidence_breakdown: calibratedBreakdown,
     evidence_pins: buildEvidencePins(bundle),
     ruled_out: bundle.ruledOut,
     remediation_steps: narrative.remediationSteps,
@@ -383,6 +656,20 @@ export async function synthesizeDiagnosis(
       mutations_blocked: auditSummary.mutationsBlocked,
       hash_chain_valid: auditSummary.chainValid,
       audit_head_hash: auditSummary.headHash,
+    },
+    approval_package: buildLevel2ApprovalPackage(
+      bundle.scenario,
+      narrative.where.service,
+      partialTelemetry,
+    ),
+    human_approval: {
+      status: 'STOPPED_AT_HUMAN_APPROVAL_GATE',
+      approver_name: null,
+      reviewer_notes: null,
+      decided_at: null,
+      decision_hash: null,
+      automated_execution: false,
+      rejection_reason: null,
     },
   };
 }
@@ -553,6 +840,8 @@ export async function synthesizeCustomSignalDossier(params: {
     generated_at: nowIso,
     severity: detectedKind === 'generic' ? 'HIGH' : 'CRITICAL',
     synthesis_engine: synthesisEngine,
+    read_only: true,
+    partial_telemetry: !hasTimestamp || !hasTraceId,
     mttd_ms: mttdMs,
     mtti_ms: mttiMs,
     custom_input: true,
@@ -631,6 +920,20 @@ export async function synthesizeCustomSignalDossier(params: {
       mutations_blocked: auditSummary.mutationsBlocked,
       hash_chain_valid: auditSummary.chainValid,
       audit_head_hash: auditSummary.headHash,
+    },
+    approval_package: buildLevel2ApprovalPackage(
+      'custom-signal',
+      targetService,
+      !hasTimestamp || !hasTraceId,
+    ),
+    human_approval: {
+      status: 'STOPPED_AT_HUMAN_APPROVAL_GATE',
+      approver_name: null,
+      reviewer_notes: null,
+      decided_at: null,
+      decision_hash: null,
+      automated_execution: false,
+      rejection_reason: null,
     },
   };
 }

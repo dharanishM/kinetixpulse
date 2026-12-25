@@ -1,6 +1,7 @@
 import {
   Activity,
   ChevronDown,
+  Compass,
   FileInput,
   Lock,
   Radar,
@@ -17,11 +18,15 @@ interface SonarHeaderProps {
   scenarios: ScenarioMetadata[];
   selectedScenario: ScenarioId;
   onSelectScenario: (id: ScenarioId) => void;
+  partialTelemetry: boolean;
+  onTogglePartialTelemetry: () => void;
   onTriggerAnomaly: () => void;
   onResetBaseline: () => void;
   onOpenAudit: () => void;
   onOpenCustomSignal: () => void;
   onTestGuardrail: () => void;
+  demoModeOpen: boolean;
+  onToggleDemoMode: () => void;
   isTestingGuardrail: boolean;
   auditSummary: {
     totalCalls: number;
@@ -40,11 +45,15 @@ export function SonarHeader({
   scenarios,
   selectedScenario,
   onSelectScenario,
+  partialTelemetry,
+  onTogglePartialTelemetry,
   onTriggerAnomaly,
   onResetBaseline,
   onOpenAudit,
   onOpenCustomSignal,
   onTestGuardrail,
+  demoModeOpen,
+  onToggleDemoMode,
   isTestingGuardrail,
   auditSummary,
 }: SonarHeaderProps) {
@@ -91,32 +100,49 @@ export function SonarHeader({
           </div>
         </div>
 
-        {/* Read-Only Airgap Shield */}
-        <button
-          type="button"
-          onClick={onOpenAudit}
-          className="group flex items-center gap-2.5 rounded-md border border-[#00FF66]/40 bg-[#00FF66]/10 px-3.5 py-1.5 font-mono text-[11px] font-medium text-[#00FF66] shadow-[inset_0_0_14px_rgba(0,255,102,0.08)] transition-colors hover:border-[#00FF66]/70 hover:bg-[#00FF66]/16 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00FF66] whitespace-nowrap shrink-0 cursor-pointer"
-          title="Open tamper-evident read-only audit trail"
-        >
-          <Lock className="h-3.5 w-3.5 shrink-0" />
-          <span>READ-ONLY AIRGAP VERIFIED (0 MUTATIONS)</span>
-          <span className="text-[#00FF66]/35" aria-hidden="true">
-            |
-          </span>
-          <span className="text-[#E6F8EC] tabular-nums">
-            {auditSummary.verifiedReadOnly} calls
-          </span>
-          {auditSummary.mutationsBlocked > 0 && (
-            <>
-              <span className="text-[#00FF66]/35" aria-hidden="true">
-                ·
-              </span>
-              <span className="text-[#FF3355] tabular-nums">
-                {auditSummary.mutationsBlocked} blocked
-              </span>
-            </>
-          )}
-        </button>
+        {/* Right Header Controls: Demo Walkthrough + Read-Only Airgap Shield */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleDemoMode}
+            aria-pressed={demoModeOpen}
+            className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 font-mono text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              demoModeOpen
+                ? 'border-[#D4FF00]/75 bg-[#D4FF00]/18 text-[#D4FF00]'
+                : 'border-[#00FF66]/25 bg-[#040c06] text-[#9FC4AA] hover:border-[#D4FF00]/50 hover:text-[#D4FF00]'
+            }`}
+            title="Start 4-step judge walkthrough tour"
+          >
+            <Compass className="h-3.5 w-3.5 shrink-0" />
+            <span>Demo Walkthrough</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenAudit}
+            className="group flex items-center gap-2.5 rounded-md border border-[#00FF66]/40 bg-[#00FF66]/10 px-3.5 py-1.5 font-mono text-[11px] font-medium text-[#00FF66] shadow-[inset_0_0_14px_rgba(0,255,102,0.08)] transition-colors hover:border-[#00FF66]/70 hover:bg-[#00FF66]/16 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00FF66] whitespace-nowrap shrink-0 cursor-pointer"
+            title="Open tamper-evident read-only audit trail"
+          >
+            <Lock className="h-3.5 w-3.5 shrink-0" />
+            <span>READ-ONLY AIRGAP VERIFIED (0 MUTATIONS)</span>
+            <span className="text-[#00FF66]/35" aria-hidden="true">
+              |
+            </span>
+            <span className="text-[#E6F8EC] tabular-nums">
+              {auditSummary.verifiedReadOnly} calls
+            </span>
+            {auditSummary.mutationsBlocked > 0 && (
+              <>
+                <span className="text-[#00FF66]/35" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-[#FF3355] tabular-nums">
+                  {auditSummary.mutationsBlocked} blocked
+                </span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Tactical Fault Simulator Ribbon */}
@@ -146,6 +172,21 @@ export function SonarHeader({
               </select>
               <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#00FF66]/70" />
             </div>
+
+            <button
+              type="button"
+              onClick={onTogglePartialTelemetry}
+              disabled={isInvestigating}
+              aria-pressed={partialTelemetry}
+              className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 font-mono text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                partialTelemetry
+                  ? 'border-[#FFB703]/65 bg-[#FFB703]/16 text-[#FFB703]'
+                  : 'border-[#00FF66]/20 bg-[#040c06] text-[#7A9E86] hover:border-[#00FF66]/45 hover:text-[#E6F8EC]'
+              }`}
+              title="Simulate noisy/incomplete telemetry to test calibrated confidence & elevated Level 2 risk"
+            >
+              <span>{partialTelemetry ? 'Noisy Telemetry: ON' : 'Noisy Telemetry: OFF'}</span>
+            </button>
 
             <button
               type="button"

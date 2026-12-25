@@ -198,12 +198,19 @@ async function startServer() {
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
+    const partialTelemetry = Boolean(req.body?.partialTelemetry);
     try {
+      sendEvent('stage', { stage: 1, label: 'Signal Ingestion (Read-Only)' });
+      await delay(140);
+
       const detectStart = Date.now();
+      sendEvent('stage', { stage: 2, label: 'Anomaly Detection' });
       const anomaly = detectAnomaly(telemetryStore.getHistory());
       const mttdMs = Math.max(42, Date.now() - detectStart + Math.floor(85 + Math.random() * 45));
       sendEvent('state', buildState());
+      await delay(140);
 
+      sendEvent('stage', { stage: 3, label: 'Root Cause Diagnosis (Level 1)' });
       const investStart = Date.now();
       const bundle = await runInvestigation(requested, anomaly, async (step, audit) => {
         sendEvent('step', {
@@ -211,11 +218,15 @@ async function startServer() {
           audit,
           auditSummary: guardrailInterceptor.getSummary(),
         });
-        await delay(300);
+        await delay(280);
       });
       const mttiMs = Math.max(320, Date.now() - investStart);
 
-      const dossier = await synthesizeDiagnosis(bundle, { mttdMs, mttiMs });
+      sendEvent('stage', { stage: 4, label: 'Remediation & Risk Modeling (Level 2)' });
+      const dossier = await synthesizeDiagnosis(bundle, { mttdMs, mttiMs }, { partialTelemetry });
+      await delay(240);
+
+      sendEvent('stage', { stage: 5, label: 'Human Approval Gate (HARD STOP)' });
       sendEvent('dossier', {
         dossier,
         auditSummary: guardrailInterceptor.getSummary(),
@@ -261,6 +272,7 @@ async function startServer() {
     };
 
     try {
+      sendEvent('stage', { stage: 1, label: 'Signal Ingestion (Read-Only)' });
       const startDetect = Date.now();
       const firstLine = rawPayload.split('\n')[0].slice(0, 110);
       const step1: ReasoningStep = {
@@ -276,9 +288,11 @@ async function startServer() {
         durationMs: 18,
       };
       const mttdMs = Math.max(24, Date.now() - startDetect + 38);
+      sendEvent('stage', { stage: 2, label: 'Anomaly Detection' });
       sendEvent('step', { step: step1, auditSummary: guardrailInterceptor.getSummary() });
-      await delay(260);
+      await delay(240);
 
+      sendEvent('stage', { stage: 3, label: 'Root Cause Diagnosis (Level 1)' });
       const investStart = Date.now();
       const readAudit = await guardrailInterceptor.executeReadOnly({
         tool_name: 'signal.ingest_readonly',
@@ -309,15 +323,16 @@ async function startServer() {
         audit: readAudit.audit,
         auditSummary: guardrailInterceptor.getSummary(),
       });
-      await delay(280);
+      await delay(260);
 
+      sendEvent('stage', { stage: 4, label: 'Remediation & Risk Modeling (Level 2)' });
       const step3: ReasoningStep = {
         id: 'custom-step-3',
         index: 3,
         agent: 'DIAGNOSTICIAN',
         phase: 'SYNTHESIZE',
-        title: 'Synthesizing calibrated custom signal diagnosis',
-        detail: 'Classifying anomaly signature, confidence breakdown, and human-approved remediation steps.',
+        title: 'Synthesizing Level 1 diagnosis & Level 2 approval package',
+        detail: 'Classifying anomaly signature, calibrated risk model, and human-approved remediation draft.',
         serviceFocus: targetService,
         outcome: 'confirmed',
         timestamp: new Date().toISOString(),
@@ -334,6 +349,7 @@ async function startServer() {
         mttiMs,
       });
 
+      sendEvent('stage', { stage: 5, label: 'Human Approval Gate (HARD STOP)' });
       sendEvent('dossier', {
         dossier,
         auditSummary: guardrailInterceptor.getSummary(),
@@ -349,6 +365,62 @@ async function startServer() {
         res.end();
       }
     }
+  });
+
+  // Level 2 Mandatory Human Approval Gate — records sign-off or rejection in the tamper-evident audit chain.
+  // Strictly zero automated infrastructure mutations occur on approval.
+  app.post('/api/approval/decision', (req, res) => {
+    const incidentId =
+      typeof req.body?.incidentId === 'string' ? req.body.incidentId.trim().slice(0, 64) : '';
+    const decisionRaw = String(req.body?.decision ?? '').toUpperCase();
+    const approverName =
+      typeof req.body?.approverName === 'string' ? req.body.approverName.trim().slice(0, 100) : '';
+    const reviewerNotes =
+      typeof req.body?.reviewerNotes === 'string' ? req.body.reviewerNotes.trim().slice(0, 600) : '';
+
+    if (!incidentId) {
+      res.status(400).json({ error: 'Missing incident identifier.' });
+      return;
+    }
+    if (decisionRaw !== 'APPROVE' && decisionRaw !== 'REJECT') {
+      res.status(400).json({ error: 'Decision must be APPROVE or REJECT.' });
+      return;
+    }
+    if (!approverName) {
+      res.status(400).json({ error: 'Approver name is required to sign off or reject.' });
+      return;
+    }
+    if (decisionRaw === 'REJECT' && !reviewerNotes) {
+      res.status(400).json({ error: 'Provide a rejection reason in Reviewer Notes before requesting re-analysis.' });
+      return;
+    }
+
+    const auditEntry = guardrailInterceptor.recordHumanDecision({
+      incidentId,
+      decision: decisionRaw,
+      approverName,
+      notes: reviewerNotes || 'Approved for manual operator handoff.',
+    });
+
+    const record = {
+      status:
+        decisionRaw === 'APPROVE'
+          ? ('APPROVED_FOR_MANUAL_HANDOFF' as const)
+          : ('REJECTED_REANALYSIS_REQUESTED' as const),
+      approver_name: approverName,
+      reviewer_notes: reviewerNotes || null,
+      decided_at: auditEntry.timestamp,
+      decision_hash: auditEntry.entry_hash,
+      automated_execution: false as const,
+      rejection_reason: decisionRaw === 'REJECT' ? reviewerNotes : null,
+    };
+
+    res.status(200).json({
+      approval: record,
+      auditEntry,
+      auditSummary: guardrailInterceptor.getSummary(),
+      auditEntries: guardrailInterceptor.getEntries(),
+    });
   });
 
   if (process.env.NODE_ENV !== 'production') {
