@@ -15,7 +15,7 @@ import {
   Undo2,
   Wrench,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type {
   ApprovalRecord,
   RCADossier,
@@ -39,6 +39,7 @@ interface RemediationApprovalGateProps {
   onApprove: (approverName: string, reviewerNotes: string) => Promise<void>;
   onReject: (approverName: string, reviewerNotes: string) => Promise<void>;
   isSubmittingDecision: boolean;
+  defaultApproverName?: string;
 }
 
 const RISK_STYLE: Record<RiskLevel, { text: string; border: string; bg: string }> = {
@@ -67,12 +68,19 @@ export function RemediationApprovalGate({
   onApprove,
   onReject,
   isSubmittingDecision,
+  defaultApproverName,
 }: RemediationApprovalGateProps) {
-  const [approverName, setApproverName] = useState('');
+  const [approverName, setApproverName] = useState(defaultApproverName ?? '');
   const [reviewerNotes, setReviewerNotes] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [copiedDraft, setCopiedDraft] = useState(false);
   const [copiedBrief, setCopiedBrief] = useState(false);
+
+  useEffect(() => {
+    if (defaultApproverName && !approverName) {
+      setApproverName(defaultApproverName);
+    }
+  }, [defaultApproverName, approverName]);
 
   if (!dossier) {
     return (

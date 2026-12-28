@@ -1,0 +1,378 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Hardened Global Helper Primitives
+    // ---------------------------------------------------------
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerUid) {
+      return isSignedIn() && request.auth.uid == ownerUid;
+    }
+
+    // Bootstrapped admin strictly checks email_verified == true; never trusts custom claims or client role fields
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'dharanish.gt650@gmail.com'
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidBoundedList(listVal, maxLen) {
+      return listVal is list && listVal.size() <= maxLen && (listVal.size() == 0 || listVal[0] is map);
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.size() >= 3 && email.size() <= 320 && email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$');
+    }
+
+    // ---------------------------------------------------------
+    // Validation Blueprints (Synchronized with firebase-blueprint.json)
+    // ---------------------------------------------------------
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'provider', 'role', 'createdAt', 'lastLoginAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'provider', 'role', 'createdAt', 'lastLoginAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidEmail(data.email)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && isValidOptionalString(data, 'photoURL', 1000)
+        && data.provider is string && data.provider in ['google.com', 'password']
+        && data.role is string && data.role == 'operator'
+        && data.createdAt is timestamp
+        && data.lastLoginAt is timestamp;
+    }
+
+    function isValidAdminGrant(data, targetUid) {
+      return data.keys().hasAll(['uid', 'grantedBy', 'note', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'grantedBy', 'note', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == targetUid
+        && isValidId(data.grantedBy)
+        && data.grantedBy == request.auth.uid
+        && data.note is string && data.note.size() <= 240
+        && data.createdAt is timestamp;
+    }
+
+    function isValidIncidentWhere(w) {
+      return w is map
+        && w.keys().hasAll(['service', 'endpoint_or_table', 'pod', 'region'])
+        && w.keys().hasOnly(['service', 'endpoint_or_table', 'pod', 'region'])
+        && w['service'] is string && w['service'] in ['api-gateway', 'auth-service', 'checkout-service', 'payment-worker', 'postgres-primary']
+        && w.endpoint_or_table is string && w.endpoint_or_table.size() <= 240
+        && w.pod is string && w.pod.size() <= 160
+        && w.region is string && w.region.size() <= 80;
+    }
+
+    function isValidHumanApproval(ha) {
+      return ha is map
+        && ha.keys().hasAll(['status', 'approver_name', 'reviewer_notes', 'decided_at', 'decision_hash', 'automated_execution'])
+        && ha.keys().hasOnly(['status', 'approver_name', 'reviewer_notes', 'decided_at', 'decision_hash', 'automated_execution', 'rejection_reason'])
+        && ha.status is string && ha.status in [
+          'STOPPED_AT_HUMAN_APPROVAL_GATE',
+          'APPROVED_FOR_MANUAL_HANDOFF',
+          'REJECTED_REANALYSIS_REQUESTED'
+        ]
+        && (ha.approver_name == null || (ha.approver_name is string && ha.approver_name.size() <= 120))
+        && (ha.reviewer_notes == null || (ha.reviewer_notes is string && ha.reviewer_notes.size() <= 1500))
+        && (ha.decided_at == null || (ha.decided_at is string && ha.decided_at.size() <= 64))
+        && (ha.decision_hash == null || (ha.decision_hash is string && ha.decision_hash.size() <= 128))
+        && (!('rejection_reason' in ha) || ha.rejection_reason == null || (ha.rejection_reason is string && ha.rejection_reason.size() <= 1500))
+        && ha.automated_execution == false;
+    }
+
+    function isValidIncident(data, incidentDocId) {
+      return data.keys().hasAll([
+          'incident_id', 'ownerUid', 'scenario_id', 'scenario_title', 'generated_at',
+          'severity', 'synthesis_engine', 'read_only', 'partial_telemetry', 'custom_input',
+          'mttd_ms', 'mtti_ms', 'what', 'where', 'why', 'confidence_score',
+          'confidence_breakdown', 'evidence_pins', 'ruled_out', 'remediation_steps',
+          'supporting_logs', 'metric_deltas', 'traces', 'read_only_guarantee',
+          'approval_package', 'human_approval', 'operator_notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'incident_id', 'ownerUid', 'scenario_id', 'scenario_title', 'generated_at',
+          'severity', 'synthesis_engine', 'read_only', 'partial_telemetry', 'custom_input',
+          'mttd_ms', 'mtti_ms', 'what', 'where', 'why', 'confidence_score',
+          'confidence_breakdown', 'evidence_pins', 'ruled_out', 'remediation_steps',
+          'supporting_logs', 'metric_deltas', 'commit_diff', 'traces', 'read_only_guarantee',
+          'approval_package', 'human_approval', 'operator_notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.incident_id)
+        && data.incident_id == incidentDocId
+        && isValidId(data.ownerUid)
+        && (data.ownerUid == request.auth.uid || isAdmin())
+        && data.scenario_id is string && data.scenario_id in ['cache-eviction', 'unindexed-query', 'payment-timeout', 'custom-signal']
+        && data.scenario_title is string && data.scenario_title.size() >= 1 && data.scenario_title.size() <= 200
+        && data.generated_at is string && data.generated_at.size() <= 64
+        && data.severity is string && data.severity in ['CRITICAL', 'HIGH']
+        && data.synthesis_engine is string && data.synthesis_engine in ['gemini-helium', 'deterministic-forensic']
+        && data.read_only == true
+        && data.partial_telemetry is bool
+        && data.custom_input is bool
+        && data.mttd_ms is number && data.mttd_ms >= 0 && data.mttd_ms <= 86400000
+        && data.mtti_ms is number && data.mtti_ms >= 0 && data.mtti_ms <= 86400000
+        && data.what is string && data.what.size() >= 1 && data.what.size() <= 2000
+        && isValidIncidentWhere(data.where)
+        && data.why is string && data.why.size() >= 1 && data.why.size() <= 4000
+        && data.confidence_score is number && data.confidence_score >= 0 && data.confidence_score <= 100
+        && isValidBoundedList(data.confidence_breakdown, 10)
+        && isValidBoundedList(data.evidence_pins, 20)
+        && isValidBoundedList(data.ruled_out, 10)
+        && isValidBoundedList(data.remediation_steps, 10)
+        && isValidBoundedList(data.supporting_logs, 50)
+        && isValidBoundedList(data.metric_deltas, 25)
+        && (!('commit_diff' in data) || data.commit_diff == null || (data.commit_diff is map && data.commit_diff.size() <= 15))
+        && isValidBoundedList(data.traces, 50)
+        && data.read_only_guarantee is map && data.read_only_guarantee.size() <= 10
+        && data.approval_package is map && data.approval_package.size() <= 10
+        && isValidHumanApproval(data.human_approval)
+        && data.operator_notes is string && data.operator_notes.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, entryDocId) {
+      return data.keys().hasAll([
+          'ownerUid', 'call_id', 'tool_name', 'target_system', 'query',
+          'method', 'mode', 'timestamp', 'duration_ms', 'verified',
+          'blocked', 'prev_hash', 'entry_hash', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'call_id', 'tool_name', 'target_system', 'query',
+          'method', 'mode', 'timestamp', 'duration_ms', 'verified',
+          'blocked', 'block_reason', 'prev_hash', 'entry_hash', 'createdAt'
+        ])
+        && isValidId(data.ownerUid)
+        && (data.ownerUid == request.auth.uid || isAdmin())
+        && isValidId(data.call_id)
+        && data.call_id == entryDocId
+        && data.tool_name is string && data.tool_name.size() >= 1 && data.tool_name.size() <= 120
+        && data.target_system is string && data.target_system.size() >= 1 && data.target_system.size() <= 120
+        && data.query is string && data.query.size() >= 1 && data.query.size() <= 1000
+        && data.method is string && data.method in ['GET', 'SELECT', 'POST', 'PUT', 'DELETE', 'PATCH', 'DDL', 'EXEC']
+        && data.mode is string && data.mode == 'READ_ONLY'
+        && data.timestamp is string && data.timestamp.size() <= 64
+        && data.duration_ms is number && data.duration_ms >= 0 && data.duration_ms <= 600000
+        && data.verified is bool
+        && data.blocked is bool
+        && isValidOptionalString(data, 'block_reason', 500)
+        && data.prev_hash is string && data.prev_hash.size() >= 4 && data.prev_hash.size() <= 128
+        && data.entry_hash is string && data.entry_hash.size() >= 4 && data.entry_hash.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCustomSignal(data) {
+      return data.keys().hasAll(['ownerUid', 'service', 'payload', 'notes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'service', 'payload', 'incident_id', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerUid)
+        && (data.ownerUid == request.auth.uid || isAdmin())
+        && data['service'] is string && data['service'] in ['api-gateway', 'auth-service', 'checkout-service', 'payment-worker', 'postgres-primary']
+        && data.payload is string && data.payload.size() >= 8 && data.payload.size() <= 32768
+        && (!('incident_id' in data) || (data.incident_id is string && data.incident_id.size() <= 128 && data.incident_id.matches('^[a-zA-Z0-9_\\-]*$')))
+        && data.notes is string && data.notes.size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['ownerUid', 'action', 'summary', 'targetId', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'action', 'summary', 'targetId', 'createdAt'])
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.action is string && data.action in [
+          'LOGIN',
+          'REGISTER',
+          'INVESTIGATION_SAVED',
+          'CUSTOM_SIGNAL_SUBMITTED',
+          'INCIDENT_UPDATED',
+          'INCIDENT_DELETED',
+          'APPROVAL_DECISION',
+          'FIREWALL_TEST',
+          'REPORT_EXPORTED'
+        ]
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 240
+        && data.targetId is string && data.targetId.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    // ---------------------------------------------------------
+    // 1. User Profiles (Strict PII Isolation — Owner or Admin Only)
+    // ---------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().lastLoginAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().role == existing().role
+        && incoming().provider == existing().provider
+        && incoming().createdAt == existing().createdAt
+        && incoming().lastLoginAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'lastLoginAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // ---------------------------------------------------------
+    // 2. Trusted Admin Grants (Strict Admin-Only Management)
+    // ---------------------------------------------------------
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isAdmin()
+        && isValidId(userId)
+        && isValidAdminGrant(incoming(), userId)
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isAdmin() && isValidId(userId) && userId != request.auth.uid;
+    }
+
+    // ---------------------------------------------------------
+    // 3. Saved RCA Incidents (Full CRUD + Terminal Approval Lock)
+    // ---------------------------------------------------------
+    match /incidents/{incidentId} {
+      allow get: if isSignedIn() && isValidId(incidentId) && (isOwner(existing().ownerUid) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(incidentId)
+        && isValidIncident(incoming(), incidentId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(incidentId)
+        && (isOwner(existing().ownerUid) || isAdmin())
+        && isValidIncident(incoming(), incidentId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().incident_id == existing().incident_id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          ||
+          // Action A: Edit incident title / operator notes
+          incoming().diff(existing()).affectedKeys().hasOnly(['scenario_title', 'operator_notes', 'updatedAt'])
+          ||
+          // Action B: Record Human Approval Gate decision (locked once APPROVED_FOR_MANUAL_HANDOFF)
+          (
+            existing().human_approval.status != 'APPROVED_FOR_MANUAL_HANDOFF'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['human_approval', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(incidentId) && (isOwner(existing().ownerUid) || isAdmin());
+    }
+
+    // ---------------------------------------------------------
+    // 4. Read-Only Audit Logs & Firewall Validation Records
+    // ---------------------------------------------------------
+    match /audit_logs/{entryId} {
+      allow get: if isSignedIn() && isValidId(entryId) && (isOwner(existing().ownerUid) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(entryId)
+        && isValidAuditLog(incoming(), entryId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser() && isValidId(entryId) && (isOwner(existing().ownerUid) || isAdmin());
+    }
+
+    // ---------------------------------------------------------
+    // 5. Custom Signal Submissions (Full CRUD)
+    // ---------------------------------------------------------
+    match /custom_signals/{signalId} {
+      allow get: if isSignedIn() && isValidId(signalId) && (isOwner(existing().ownerUid) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(signalId)
+        && isValidCustomSignal(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(signalId)
+        && (isOwner(existing().ownerUid) || isAdmin())
+        && isValidCustomSignal(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'service', 'incident_id', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(signalId) && (isOwner(existing().ownerUid) || isAdmin());
+    }
+
+    // ---------------------------------------------------------
+    // 6. Real-Time Activity Logs (Analytics Pipeline)
+    // ---------------------------------------------------------
+    match /activity_logs/{activityId} {
+      allow get: if isSignedIn() && isValidId(activityId) && (isOwner(existing().ownerUid) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn()
+        && isValidId(activityId)
+        && isValidActivityLog(incoming())
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser() && isValidId(activityId) && (isOwner(existing().ownerUid) || isAdmin());
+    }
+  }
+}

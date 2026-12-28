@@ -4,10 +4,13 @@ import {
   Compass,
   FileInput,
   Lock,
+  LogIn,
+  LogOut,
   Radar,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  User as UserIcon,
   Zap,
 } from 'lucide-react';
 import type { ScenarioId, ScenarioMetadata } from '../../shared/types.ts';
@@ -37,6 +40,10 @@ interface SonarHeaderProps {
     headHash: string;
   };
   llmProviderAvailable: boolean;
+  userLabel?: string | null;
+  emailVerified?: boolean;
+  onOpenAuth: () => void;
+  onSignOut: () => void;
 }
 
 export function SonarHeader({
@@ -56,6 +63,10 @@ export function SonarHeader({
   onToggleDemoMode,
   isTestingGuardrail,
   auditSummary,
+  userLabel,
+  emailVerified,
+  onOpenAuth,
+  onSignOut,
 }: SonarHeaderProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-[#00FF66]/25 bg-[#030804]/92 backdrop-blur-md">
@@ -116,6 +127,43 @@ export function SonarHeader({
             <Compass className="h-3.5 w-3.5 shrink-0" />
             <span>Demo Walkthrough</span>
           </button>
+
+          {userLabel ? (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={onOpenAuth}
+                className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 font-mono text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  emailVerified
+                    ? 'border-[#00FF66]/35 bg-[#08150C] text-[#E6F8EC] hover:border-[#00FF66]/65'
+                    : 'border-[#FFB703]/55 bg-[#1a1304] text-[#FFB703] hover:border-[#FFB703]'
+                }`}
+                title={emailVerified ? 'Firestore account connected' : 'Verify email to enable Firestore writes'}
+              >
+                <UserIcon className="h-3.5 w-3.5 shrink-0 text-[#00FF66]" />
+                <span className="max-w-[110px] truncate">{userLabel}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="flex items-center justify-center rounded-md border border-[#00FF66]/20 bg-[#040c06] p-1.5 text-[#8EB098] transition-colors hover:border-[#FF3355]/50 hover:text-[#FF859A] shrink-0 cursor-pointer"
+                title="Sign out"
+                aria-label="Sign out"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenAuth}
+              className="flex items-center gap-1.5 rounded-md border border-[#00FF66]/35 bg-[#040c06] px-3 py-1.5 font-mono text-[11px] font-medium text-[#00FF66] transition-colors hover:border-[#00FF66]/70 hover:bg-[#00FF66]/12 whitespace-nowrap shrink-0 cursor-pointer"
+              title="Sign in to sync records with Cloud Firestore"
+            >
+              <LogIn className="h-3.5 w-3.5 shrink-0" />
+              <span>Sign In</span>
+            </button>
+          )}
 
           <button
             type="button"

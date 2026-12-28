@@ -1,4 +1,4 @@
-import { ShieldCheck } from 'lucide-react';
+import { CheckCircle2, ShieldCheck } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ApprovalRecord,
@@ -9,17 +9,47 @@ import type {
   ServiceId,
   TelemetryStateResponse,
 } from '../shared/types.ts';
+import { AuthModal } from './components/AuthModal.tsx';
 import { CustomSignalModal } from './components/CustomSignalModal.tsx';
 import { DEMO_CHECKPOINTS, DemoWalkthrough } from './components/DemoWalkthrough.tsx';
 import { EvidenceInspector, type InspectorTab } from './components/EvidenceInspector.tsx';
+import { useFirebaseAuth } from './components/FirebaseProvider.tsx';
 import { ForensicDossier } from './components/ForensicDossier.tsx';
 import { PipelineTracker } from './components/PipelineTracker.tsx';
 import { PolicyGuardrailModal } from './components/PolicyGuardrailModal.tsx';
 import { ReasoningTrace } from './components/ReasoningTrace.tsx';
 import { RemediationApprovalGate } from './components/RemediationApprovalGate.tsx';
+import { SavedRecordsPanel } from './components/SavedRecordsPanel.tsx';
 import { SonarHeader } from './components/SonarHeader.tsx';
 import { TelemetryCharts } from './components/TelemetryCharts.tsx';
 import { TopologyRadar } from './components/TopologyRadar.tsx';
+import {
+  deleteAuditLogRecord,
+  deleteCustomSignalRecord,
+  deleteIncidentRecord,
+  formatReadableFirestoreError,
+  grantAdminAccess,
+  logActivityEvent,
+  revokeAdminAccess,
+  saveAuditLogRecord,
+  saveCustomSignalRecord,
+  saveIncidentRecord,
+  subscribeActivityLogs,
+  subscribeAdminGrants,
+  subscribeAllUsers,
+  subscribeUserAuditLogs,
+  subscribeUserCustomSignals,
+  subscribeUserIncidents,
+  updateCustomSignalRecord,
+  updateIncidentApproval,
+  updateIncidentMetadata,
+  type PersistedActivityLog,
+  type PersistedAdminGrant,
+  type PersistedAuditEntry,
+  type PersistedCustomSignal,
+  type PersistedIncidentRecord,
+  type PersistedUserProfile,
+} from './lib/firebase.ts';
 
 export default function App() {
   const [telemetry, setTelemetry] = useState<TelemetryStateResponse | null>(null);
@@ -48,7 +78,135 @@ export default function App() {
   const [demoStepIndex, setDemoStepIndex] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const { user, isAdmin, authReady, signOutUser } = useFirebaseAuth();
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [savedIncidents, setSavedIncidents] = useState<PersistedIncidentRecord[]>([]);
+  const [savedSignals, setSavedSignals] = useState<PersistedCustomSignal[]>([]);
+  const [savedAuditLogs, setSavedAuditLogs] = useState<PersistedAuditEntry[]>([]);
+  const [activityLogs, setActivityLogs] = useState<PersistedActivityLog[]>([]);
+  const [allUsers, setAllUsers] = useState<PersistedUserProfile[]>([]);
+  const [adminGrants, setAdminGrants] = useState<PersistedAdminGrant[]>([]);
+  const [isLoadingCloud, setIsLoadingCloud] = useState(false);
+  const [isSavingCurrent, setIsSavingCurrent] = useState(false);
+
   const abortRef = useRef<AbortController | null>(null);
+  const pendingSignalDocRef = useRef<{ id: string; service: ServiceId } | null>(null);
+  const successTimerRef = useRef<number | null>(null);
+
+  const showSuccess = useCallback((msg: string) => {
+    setSuccessMsg(msg);
+    if (successTimerRef.current) window.clearTimeout(successTimerRef.current);
+    successTimerRef.current = window.setTimeout(() => setSuccessMsg(null), 4000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (successTimerRef.current) window.clearTimeout(successTimerRef.current);
+    };
+  }, []);
+
+  // Real-time Firestore subscriptions (strictly gated on auth readiness + signed-in user)
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!authReady || !uid) {
+      setSavedIncidents([]);
+      setSavedSignals([]);
+      setSavedAuditLogs([]);
+      setActivityLogs([]);
+      setAllUsers([]);
+      setAdminGrants([]);
+      setIsLoadingCloud(false);
+      return;
+    }
+
+    setIsLoadingCloud(true);
+    let incidentsLoaded = false;
+    let signalsLoaded = false;
+    let auditLoaded = false;
+
+    const markReady = () => {
+      if (incidentsLoaded && signalsLoaded && auditLoaded) {
+        setIsLoadingCloud(false);
+      }
+    };
+
+    const unsubIncidents = subscribeUserIncidents(
+      uid,
+      (items) => {
+        setSavedIncidents(items);
+        incidentsLoaded = true;
+        markReady();
+      },
+      (err) => {
+        setIsLoadingCloud(false);
+        setErrorMsg(formatReadableFirestoreError(err));
+      },
+      isAdmin,
+    );
+
+    const unsubSignals = subscribeUserCustomSignals(
+      uid,
+      (items) => {
+        setSavedSignals(items);
+        signalsLoaded = true;
+        markReady();
+      },
+      (err) => {
+        setIsLoadingCloud(false);
+        setErrorMsg(formatReadableFirestoreError(err));
+      },
+      isAdmin,
+    );
+
+    const unsubAudit = subscribeUserAuditLogs(
+      uid,
+      (items) => {
+        setSavedAuditLogs(items);
+        auditLoaded = true;
+        markReady();
+      },
+      (err) => {
+        setIsLoadingCloud(false);
+        setErrorMsg(formatReadableFirestoreError(err));
+      },
+      isAdmin,
+    );
+
+    const unsubActivity = subscribeActivityLogs(
+      uid,
+      isAdmin,
+      (items) => setActivityLogs(items),
+      () => {
+        // Non-fatal analytics listener fallback
+      },
+    );
+
+    let unsubUsers = () => {};
+    let unsubGrants = () => {};
+    if (isAdmin) {
+      unsubUsers = subscribeAllUsers(
+        (items) => setAllUsers(items),
+        (err) => setErrorMsg(formatReadableFirestoreError(err)),
+      );
+      unsubGrants = subscribeAdminGrants(
+        (items) => setAdminGrants(items),
+        () => {},
+      );
+    } else {
+      setAllUsers([]);
+      setAdminGrants([]);
+    }
+
+    return () => {
+      unsubIncidents();
+      unsubSignals();
+      unsubAudit();
+      unsubActivity();
+      unsubUsers();
+      unsubGrants();
+    };
+  }, [authReady, user?.uid, isAdmin]);
 
   const fetchState = useCallback(async () => {
     try {
@@ -151,6 +309,43 @@ export default function App() {
           setActiveNodeId(finalDossier.where.service);
           setActiveHop(null);
           setTelemetry((prev) => (prev ? { ...prev, auditSummary } : prev));
+
+          // Persist completed investigation & link pending custom signal in Firestore
+          const currentUser = user;
+          if (currentUser && currentUser.emailVerified) {
+            void saveIncidentRecord(finalDossier, currentUser.uid)
+              .then(() => {
+                showSuccess(`Saved ${finalDossier.incident_id} permanently to Cloud Firestore.`);
+                void logActivityEvent({
+                  ownerUid: currentUser.uid,
+                  action: 'INVESTIGATION_SAVED',
+                  summary: `Saved RCA dossier ${finalDossier.incident_id} (${finalDossier.where.service})`,
+                  targetId: finalDossier.incident_id,
+                });
+              })
+              .catch((err) => {
+                setErrorMsg(formatReadableFirestoreError(err));
+              });
+
+            const latestAudit = entries[0];
+            if (latestAudit) {
+              void saveAuditLogRecord(latestAudit, currentUser.uid).catch(() => {
+                // Non-fatal secondary log persistence
+              });
+            }
+
+            if (pendingSignalDocRef.current) {
+              const { id, service } = pendingSignalDocRef.current;
+              pendingSignalDocRef.current = null;
+              void updateCustomSignalRecord(id, {
+                service,
+                notes: '',
+                incident_id: finalDossier.incident_id,
+              }).catch(() => {
+                // Non-fatal link update
+              });
+            }
+          }
         } else if (eventName === 'error') {
           setErrorMsg(String(payload.message ?? 'Investigation error.'));
         }
@@ -230,6 +425,28 @@ export default function App() {
     setActiveNodeId(service);
     setActiveHop(null);
 
+    pendingSignalDocRef.current = null;
+
+    // Persist custom signal form submission to Firestore when verified user is signed in
+    if (user && user.emailVerified) {
+      try {
+        const signalDocId = await saveCustomSignalRecord({
+          ownerUid: user.uid,
+          service,
+          payload,
+        });
+        pendingSignalDocRef.current = { id: signalDocId, service };
+        void logActivityEvent({
+          ownerUid: user.uid,
+          action: 'CUSTOM_SIGNAL_SUBMITTED',
+          summary: `Submitted custom signal targeting ${service}`,
+          targetId: signalDocId,
+        });
+      } catch (err) {
+        setErrorMsg(formatReadableFirestoreError(err));
+      }
+    }
+
     try {
       const streamRes = await fetch('/api/investigate/custom', {
         method: 'POST',
@@ -285,6 +502,37 @@ export default function App() {
       setAuditEntries(body.auditEntries);
       setTelemetry((prev) => (prev ? { ...prev, auditSummary: body.auditSummary } : prev));
       setDossier((prev) => (prev ? { ...prev, human_approval: body.approval } : prev));
+
+      if (user && user.emailVerified) {
+        try {
+          const alreadySaved = savedIncidents.some((i) => i.incident_id === dossier.incident_id);
+          if (!alreadySaved) {
+            await saveIncidentRecord(
+              { ...dossier, human_approval: body.approval },
+              user.uid,
+            );
+          } else {
+            await updateIncidentApproval(dossier.incident_id, body.approval);
+          }
+          const latestAudit = body.auditEntries[0];
+          if (latestAudit) {
+            void saveAuditLogRecord(latestAudit, user.uid).catch(() => {});
+          }
+          showSuccess(
+            decision === 'APPROVE'
+              ? `Approval sign-off for ${dossier.incident_id} saved to Cloud Firestore.`
+              : `Rejection decision for ${dossier.incident_id} saved to Cloud Firestore.`,
+          );
+          void logActivityEvent({
+            ownerUid: user.uid,
+            action: 'APPROVAL_DECISION',
+            summary: `${decision} gate decision for ${dossier.incident_id} by ${approverName}`,
+            targetId: dossier.incident_id,
+          });
+        } catch (cloudErr) {
+          setErrorMsg(formatReadableFirestoreError(cloudErr));
+        }
+      }
 
       if (decision === 'REJECT') {
         // Trigger deeper re-analysis cleanly after recording the rejection in the audit log
@@ -346,6 +594,19 @@ export default function App() {
         callId: data.auditEntry.call_id,
         message: `"${data.auditEntry.query}" — ${data.reason}`,
       });
+      if (user && user.emailVerified) {
+        void saveAuditLogRecord(data.auditEntry, user.uid)
+          .then(() => {
+            showSuccess(`Firewall test ${data.auditEntry.call_id} persisted to Firestore.`);
+            void logActivityEvent({
+              ownerUid: user.uid,
+              action: 'FIREWALL_TEST',
+              summary: `Firewall test ${data.blocked ? 'BLOCKED' : 'ALLOWED'}: ${data.auditEntry.query.slice(0, 80)}`,
+              targetId: data.auditEntry.call_id,
+            });
+          })
+          .catch((err) => setErrorMsg(formatReadableFirestoreError(err)));
+      }
       setInspectorTab('audit');
       document.getElementById('evidence-inspector')?.scrollIntoView({
         behavior: 'smooth',
@@ -395,6 +656,151 @@ export default function App() {
     });
   };
 
+  const handleSaveCurrentDossier = async () => {
+    if (!dossier || !user) {
+      setAuthModalOpen(true);
+      return;
+    }
+    setIsSavingCurrent(true);
+    setErrorMsg(null);
+    try {
+      await saveIncidentRecord(dossier, user.uid);
+      showSuccess(`Saved ${dossier.incident_id} to Cloud Firestore.`);
+    } catch (err) {
+      setErrorMsg(formatReadableFirestoreError(err));
+    } finally {
+      setIsSavingCurrent(false);
+    }
+  };
+
+  const handleLoadIncident = (record: PersistedIncidentRecord) => {
+    setDossier(record);
+    setPipelineStage(5);
+    setActiveNodeId(record.where.service);
+    setSelectedServiceFilter(null);
+    setRuledOutServices(record.ruled_out.map((r) => r.service));
+    showSuccess(`Loaded saved incident ${record.incident_id} from Firestore.`);
+    document.getElementById('level-1-diagnosis')?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'start',
+    });
+  };
+
+  const handleUpdateIncident = async (
+    incidentId: string,
+    updates: { scenario_title: string; operator_notes: string },
+  ) => {
+    setErrorMsg(null);
+    try {
+      await updateIncidentMetadata(incidentId, updates);
+      if (dossier?.incident_id === incidentId) {
+        setDossier((prev) =>
+          prev ? { ...prev, scenario_title: updates.scenario_title } : prev,
+        );
+      }
+      showSuccess(`Updated ${incidentId} in Cloud Firestore.`);
+      if (user) {
+        void logActivityEvent({
+          ownerUid: user.uid,
+          action: 'INCIDENT_UPDATED',
+          summary: `Updated metadata/notes for ${incidentId}`,
+          targetId: incidentId,
+        });
+      }
+    } catch (err) {
+      setErrorMsg(formatReadableFirestoreError(err));
+    }
+  };
+
+  const handleDeleteIncident = async (incidentId: string) => {
+    setErrorMsg(null);
+    try {
+      await deleteIncidentRecord(incidentId);
+      showSuccess(`Deleted ${incidentId} from Cloud Firestore.`);
+      if (user) {
+        void logActivityEvent({
+          ownerUid: user.uid,
+          action: 'INCIDENT_DELETED',
+          summary: `Deleted incident ${incidentId}`,
+          targetId: incidentId,
+        });
+      }
+    } catch (err) {
+      setErrorMsg(formatReadableFirestoreError(err));
+    }
+  };
+
+  const handleUpdateSignal = async (
+    signalId: string,
+    updates: { service: ServiceId; notes: string; incident_id?: string },
+  ) => {
+    setErrorMsg(null);
+    try {
+      await updateCustomSignalRecord(signalId, updates);
+      showSuccess('Custom signal updated in Cloud Firestore.');
+    } catch (err) {
+      setErrorMsg(formatReadableFirestoreError(err));
+    }
+  };
+
+  const handleDeleteSignal = async (signalId: string) => {
+    setErrorMsg(null);
+    try {
+      await deleteCustomSignalRecord(signalId);
+      showSuccess('Custom signal deleted from Cloud Firestore.');
+    } catch (err) {
+      setErrorMsg(formatReadableFirestoreError(err));
+    }
+  };
+
+  const handleDeleteAuditEntry = async (callId: string) => {
+    setErrorMsg(null);
+    try {
+      await deleteAuditLogRecord(callId);
+      showSuccess(`Audit entry ${callId} deleted from Cloud Firestore.`);
+    } catch (err) {
+      setErrorMsg(formatReadableFirestoreError(err));
+    }
+  };
+
+  const handleGrantAdmin = async (targetUid: string) => {
+    if (!user) return;
+    setErrorMsg(null);
+    try {
+      await grantAdminAccess(targetUid, user.uid);
+      showSuccess('Admin access granted.');
+    } catch (err) {
+      setErrorMsg(formatReadableFirestoreError(err));
+    }
+  };
+
+  const handleRevokeAdmin = async (targetUid: string) => {
+    setErrorMsg(null);
+    try {
+      await revokeAdminAccess(targetUid);
+      showSuccess('Admin access revoked.');
+    } catch (err) {
+      setErrorMsg(formatReadableFirestoreError(err));
+    }
+  };
+
+  const handleReportExported = (label: string) => {
+    showSuccess(`${label} generated from live Firestore records.`);
+    if (user) {
+      void logActivityEvent({
+        ownerUid: user.uid,
+        action: 'REPORT_EXPORTED',
+        summary: `Exported ${label}`,
+        targetId: '',
+      });
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOutUser();
+    showSuccess('Signed out. Local telemetry monitoring remains active.');
+  };
+
   if (!telemetry) {
     return (
       <div className="sonar-canvas flex min-h-screen items-center justify-center">
@@ -429,12 +835,23 @@ export default function App() {
           isTestingGuardrail={isTestingGuardrail}
           auditSummary={telemetry.auditSummary}
           llmProviderAvailable={telemetry.llmProviderAvailable}
+          userLabel={user ? user.displayName || user.email?.split('@')[0] || 'Operator' : null}
+          emailVerified={Boolean(user?.emailVerified)}
+          onOpenAuth={() => setAuthModalOpen(true)}
+          onSignOut={() => void handleSignOut()}
         />
 
         <main className="mx-auto w-full max-w-[1440px] flex-1 space-y-4 px-5 py-5">
           {errorMsg && (
             <div className="rounded-md border border-[#FF3355]/55 bg-[#FF3355]/12 px-4 py-2.5 font-mono text-xs text-[#FF859A]">
               {errorMsg}
+            </div>
+          )}
+
+          {successMsg && (
+            <div className="flex items-center gap-2 rounded-md border border-[#00FF66]/45 bg-[#00FF66]/12 px-4 py-2.5 font-mono text-xs text-[#9EF7C0]">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#00FF66]" />
+              <span>{successMsg}</span>
             </div>
           )}
 
@@ -512,6 +929,7 @@ export default function App() {
             edges={telemetry.edges}
             onInspectService={handleSelectTopologyNode}
             isSubmittingDecision={isSubmittingDecision}
+            defaultApproverName={user?.displayName || user?.email?.split('@')[0] || undefined}
             onApprove={(name, notes) => handleApprovalDecision('APPROVE', name, notes)}
             onReject={(name, notes) => handleApprovalDecision('REJECT', name, notes)}
           />
@@ -531,8 +949,43 @@ export default function App() {
             isTestingGuardrail={isTestingGuardrail}
             lastGuardrailAlert={lastGuardrailAlert}
           />
+
+          {/* Row 5: Real-Time Cloud Firestore Incident & Signal Vault (Full CRUD & Analytics) */}
+          <SavedRecordsPanel
+            currentUserId={user?.uid ?? null}
+            isAuthenticated={Boolean(user)}
+            isAdmin={isAdmin}
+            emailVerified={Boolean(user?.emailVerified)}
+            isLoading={isLoadingCloud}
+            isSavingCurrent={isSavingCurrent}
+            currentDossier={dossier}
+            savedIncidents={savedIncidents}
+            savedSignals={savedSignals}
+            savedAuditLogs={savedAuditLogs}
+            activityLogs={activityLogs}
+            allUsers={allUsers}
+            adminGrants={adminGrants}
+            onOpenAuth={() => setAuthModalOpen(true)}
+            onSaveCurrentDossier={handleSaveCurrentDossier}
+            onLoadIncident={handleLoadIncident}
+            onUpdateIncident={handleUpdateIncident}
+            onDeleteIncident={handleDeleteIncident}
+            onLoadSignal={(sig) => void handleAnalyzeCustomSignal(sig.payload, sig.service)}
+            onUpdateSignal={handleUpdateSignal}
+            onDeleteSignal={handleDeleteSignal}
+            onDeleteAuditEntry={handleDeleteAuditEntry}
+            onGrantAdmin={handleGrantAdmin}
+            onRevokeAdmin={handleRevokeAdmin}
+            onReportExported={handleReportExported}
+          />
         </main>
       </div>
+
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onSuccess={showSuccess}
+      />
 
       <CustomSignalModal
         open={customModalOpen}

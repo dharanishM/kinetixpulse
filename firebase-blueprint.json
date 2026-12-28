@@ -1,0 +1,426 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated operator profile with owner/admin PII isolation.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 320
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["google.com", "password"]
+        },
+        "role": {
+          "type": "string",
+          "enum": ["operator"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "provider", "role", "createdAt", "lastLoginAt"]
+    },
+    "AdminGrant": {
+      "title": "AdminGrant",
+      "description": "Trusted role grant document conferring workspace administrator privileges.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "grantedBy", "note", "createdAt"]
+    },
+    "IncidentRecord": {
+      "title": "IncidentRecord",
+      "description": "Persisted Level 1 RCA dossier and Level 2 Remediation & Human Approval Gate package.",
+      "type": "object",
+      "properties": {
+        "incident_id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "scenario_id": {
+          "type": "string",
+          "enum": ["cache-eviction", "unindexed-query", "payment-timeout", "custom-signal"]
+        },
+        "scenario_title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "generated_at": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["CRITICAL", "HIGH"]
+        },
+        "synthesis_engine": {
+          "type": "string",
+          "enum": ["gemini-helium", "deterministic-forensic"]
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "partial_telemetry": {
+          "type": "boolean"
+        },
+        "custom_input": {
+          "type": "boolean"
+        },
+        "mttd_ms": {
+          "type": "number"
+        },
+        "mtti_ms": {
+          "type": "number"
+        },
+        "what": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "where": {
+          "type": "object"
+        },
+        "why": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "confidence_score": {
+          "type": "number"
+        },
+        "confidence_breakdown": {
+          "type": "array"
+        },
+        "evidence_pins": {
+          "type": "array"
+        },
+        "ruled_out": {
+          "type": "array"
+        },
+        "remediation_steps": {
+          "type": "array"
+        },
+        "supporting_logs": {
+          "type": "array"
+        },
+        "metric_deltas": {
+          "type": "array"
+        },
+        "commit_diff": {
+          "type": "object"
+        },
+        "traces": {
+          "type": "array"
+        },
+        "read_only_guarantee": {
+          "type": "object"
+        },
+        "approval_package": {
+          "type": "object"
+        },
+        "human_approval": {
+          "type": "object"
+        },
+        "operator_notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "incident_id",
+        "ownerUid",
+        "scenario_id",
+        "scenario_title",
+        "generated_at",
+        "severity",
+        "synthesis_engine",
+        "read_only",
+        "partial_telemetry",
+        "custom_input",
+        "mttd_ms",
+        "mtti_ms",
+        "what",
+        "where",
+        "why",
+        "confidence_score",
+        "confidence_breakdown",
+        "evidence_pins",
+        "ruled_out",
+        "remediation_steps",
+        "supporting_logs",
+        "metric_deltas",
+        "traces",
+        "read_only_guarantee",
+        "approval_package",
+        "human_approval",
+        "operator_notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLogRecord": {
+      "title": "AuditLogRecord",
+      "description": "Tamper-evident read-only audit trail and firewall test record.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "call_id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tool_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "target_system": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "method": {
+          "type": "string",
+          "enum": ["GET", "SELECT", "POST", "PUT", "DELETE", "PATCH", "DDL", "EXEC"]
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["READ_ONLY"]
+        },
+        "timestamp": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "duration_ms": {
+          "type": "number"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "blocked": {
+          "type": "boolean"
+        },
+        "block_reason": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "prev_hash": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128
+        },
+        "entry_hash": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "call_id",
+        "tool_name",
+        "target_system",
+        "query",
+        "method",
+        "mode",
+        "timestamp",
+        "duration_ms",
+        "verified",
+        "blocked",
+        "prev_hash",
+        "entry_hash",
+        "createdAt"
+      ]
+    },
+    "CustomSignalRecord": {
+      "title": "CustomSignalRecord",
+      "description": "User-submitted custom JSON metric spike or error log payload.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "service": {
+          "type": "string",
+          "enum": [
+            "api-gateway",
+            "auth-service",
+            "checkout-service",
+            "payment-worker",
+            "postgres-primary"
+          ]
+        },
+        "payload": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 32768
+        },
+        "incident_id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "service", "payload", "notes", "createdAt", "updatedAt"]
+    },
+    "ActivityLogRecord": {
+      "title": "ActivityLogRecord",
+      "description": "Discrete user activity events used to compute real daily and monthly analytics.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "LOGIN",
+            "REGISTER",
+            "INVESTIGATION_SAVED",
+            "CUSTOM_SIGNAL_SUBMITTED",
+            "INCIDENT_UPDATED",
+            "INCIDENT_DELETED",
+            "APPROVAL_DECISION",
+            "FIREWALL_TEST",
+            "REPORT_EXPORTED"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "targetId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "action", "summary", "targetId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner/admin-only user profiles storing authentication metadata and login timestamps."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Trusted admin grant documents managed exclusively by verified administrators."
+    },
+    "/incidents/{incidentId}": {
+      "schema": { "$ref": "#/entities/IncidentRecord" },
+      "description": "Saved RCA dossiers including Level 1 diagnosis and Level 2 approval packages."
+    },
+    "/audit_logs/{entryId}": {
+      "schema": { "$ref": "#/entities/AuditLogRecord" },
+      "description": "Persisted read-only audit trail and interactive firewall validation records."
+    },
+    "/custom_signals/{signalId}": {
+      "schema": { "$ref": "#/entities/CustomSignalRecord" },
+      "description": "Persisted custom log/JSON signal submissions analyzed by the RCA pipeline."
+    },
+    "/activity_logs/{activityId}": {
+      "schema": { "$ref": "#/entities/ActivityLogRecord" },
+      "description": "Real-time discrete user activity records powering daily and monthly analytics."
+    }
+  }
+}
