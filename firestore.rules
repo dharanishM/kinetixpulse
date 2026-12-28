@@ -134,7 +134,7 @@ service cloud.firestore {
         && data.incident_id == incidentDocId
         && isValidId(data.ownerUid)
         && (data.ownerUid == request.auth.uid || isAdmin())
-        && data.scenario_id is string && data.scenario_id in ['cache-eviction', 'unindexed-query', 'payment-timeout', 'custom-signal']
+        && data.scenario_id is string && data.scenario_id in ['cache-eviction', 'unindexed-query', 'payment-timeout', 'upstream-rate-limit', 'ambiguous-signal', 'custom-signal']
         && data.scenario_title is string && data.scenario_title.size() >= 1 && data.scenario_title.size() <= 200
         && data.generated_at is string && data.generated_at.size() <= 64
         && data.severity is string && data.severity in ['CRITICAL', 'HIGH']

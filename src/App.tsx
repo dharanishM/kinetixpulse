@@ -11,6 +11,7 @@ import type {
 } from '../shared/types.ts';
 import { AuthModal } from './components/AuthModal.tsx';
 import { CustomSignalModal } from './components/CustomSignalModal.tsx';
+import { DataFileAnalysis } from './components/DataFileAnalysis.tsx';
 import { DEMO_CHECKPOINTS, DemoWalkthrough } from './components/DemoWalkthrough.tsx';
 import { EvidenceInspector, type InspectorTab } from './components/EvidenceInspector.tsx';
 import { useFirebaseAuth } from './components/FirebaseProvider.tsx';
@@ -346,6 +347,12 @@ export default function App() {
               });
             }
           }
+        } else if (eventName === 'no_incident') {
+          setPipelineStage(2);
+          setDossier(null);
+          setActiveNodeId(null);
+          setActiveHop(null);
+          showSuccess(String(payload.message ?? 'Healthy traffic — no incident raised.'));
         } else if (eventName === 'error') {
           setErrorMsg(String(payload.message ?? 'Investigation error.'));
         }
@@ -948,6 +955,15 @@ export default function App() {
             onTestFirewallCommand={handleTestFirewallCommand}
             isTestingGuardrail={isTestingGuardrail}
             lastGuardrailAlert={lastGuardrailAlert}
+          />
+
+          {/* Row 4b: Read-Only Data File Analysis (.log / .txt / .csv / .json) */}
+          <DataFileAnalysis
+            defaultReviewerName={user?.displayName || user?.email?.split('@')[0] || undefined}
+            onAuditUpdated={(entries, summary) => {
+              setAuditEntries(entries);
+              setTelemetry((prev) => (prev ? { ...prev, auditSummary: summary } : prev));
+            }}
           />
 
           {/* Row 5: Real-Time Cloud Firestore Incident & Signal Vault (Full CRUD & Analytics) */}

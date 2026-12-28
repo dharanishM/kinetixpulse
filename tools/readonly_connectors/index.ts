@@ -79,6 +79,30 @@ export async function queryDbDiagnostics(
           seqScansPerMin: 64,
         };
       }
+      if (scenario === 'upstream-rate-limit') {
+        return {
+          activeConnections: 78,
+          maxConnections: 200,
+          topWaitEvent: 'None (nominal)',
+          seqScansPerMin: 14,
+        };
+      }
+      if (scenario === 'ambiguous-signal') {
+        return {
+          activeConnections: 0,
+          maxConnections: 0,
+          topWaitEvent: 'MISSING_TELEMETRY',
+          seqScansPerMin: 0,
+        };
+      }
+      if (scenario === 'healthy-baseline') {
+        return {
+          activeConnections: 68,
+          maxConnections: 200,
+          topWaitEvent: 'None (nominal)',
+          seqScansPerMin: 8,
+        };
+      }
       return {
         activeConnections: 108,
         maxConnections: 200,
@@ -92,7 +116,7 @@ export async function queryDbDiagnostics(
 export async function queryDeployments(
   service: ServiceId,
   scenario: ScenarioId,
-): Promise<{ data: CommitDiff; audit: AuditEntry }> {
+): Promise<{ data: CommitDiff | null; audit: AuditEntry }> {
   return guardrailInterceptor.executeReadOnly({
     tool_name: 'github.get_recent_diff',
     target_system: `git/${service}`,

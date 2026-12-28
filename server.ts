@@ -12,6 +12,8 @@ import {
   inferCommandMethod,
   ReadOnlyViolationError,
 } from './tools/readonly_connectors/guardrail.ts';
+import { analyzeDataFile, MAX_DATA_FILE_BYTES } from './shared/dataFileAnalysis.ts';
+import { DATA_FILE_SAMPLES } from './data/fileAnalysisSamples.ts';
 import { SCENARIOS, telemetryStore, THRESHOLDS } from './tools/readonly_connectors/telemetryStore.ts';
 
 const VALID_SERVICES = new Set<ServiceId>([
@@ -25,7 +27,14 @@ const VALID_SERVICES = new Set<ServiceId>([
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VALID_SCENARIOS = new Set<ScenarioId>(['cache-eviction', 'unindexed-query', 'payment-timeout']);
+const VALID_SCENARIOS = new Set<ScenarioId>([
+  'cache-eviction',
+  'unindexed-query',
+  'payment-timeout',
+  'upstream-rate-limit',
+  'ambiguous-signal',
+  'healthy-baseline',
+]);
 
 const MUTATION_TEST_PAYLOADS: Array<{
   query: string;
@@ -61,7 +70,7 @@ function buildState(): TelemetryStateResponse {
   const activeScenario = telemetryStore.getActiveScenario();
   const latestAnomaly = detectAnomaly(history);
   return {
-    status: activeScenario ? 'ANOMALY_ACTIVE' : 'NOMINAL',
+    status: !activeScenario || activeScenario === 'healthy-baseline' ? 'NOMINAL' : 'ANOMALY_ACTIVE',
     activeScenario,
     scenarios: SCENARIOS,
     history,
@@ -80,7 +89,7 @@ function delay(ms: number): Promise<void> {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, mode: 'READ_ONLY', service: 'abyssal-rca' });
@@ -209,6 +218,16 @@ async function startServer() {
       const mttdMs = Math.max(42, Date.now() - detectStart + Math.floor(85 + Math.random() * 45));
       sendEvent('state', buildState());
       await delay(140);
+
+      if (!anomaly.detected) {
+        sendEvent('no_incident', {
+          status: 'NO_INCIDENT',
+          anomaly,
+          message: 'No fault detected. All monitored signals remain within rolling 3σ envelopes — zero incidents raised.',
+        });
+        sendEvent('done', { ok: true, noIncident: true });
+        return;
+      }
 
       sendEvent('stage', { stage: 3, label: 'Root Cause Diagnosis (Level 1)' });
       const investStart = Date.now();
@@ -417,6 +436,106 @@ async function startServer() {
 
     res.status(200).json({
       approval: record,
+      auditEntry,
+      auditSummary: guardrailInterceptor.getSummary(),
+      auditEntries: guardrailInterceptor.getEntries(),
+    });
+  });
+
+  // Read-only Data File Analysis routes (.log, .txt, .csv, .json, max 1 MB)
+  app.get('/api/data-analysis/samples', (_req, res) => {
+    res.json({ samples: DATA_FILE_SAMPLES });
+  });
+
+  app.post('/api/data-analysis/analyze', async (req, res) => {
+    const content = typeof req.body?.content === 'string' ? req.body.content : '';
+    const filename = typeof req.body?.filename === 'string' ? req.body.filename.trim().slice(0, 180) : undefined;
+    const byteSize = Buffer.byteLength(content, 'utf8');
+
+    if (byteSize > MAX_DATA_FILE_BYTES) {
+      res.status(413).json({
+        error: `File is too large (${(byteSize / (1024 * 1024)).toFixed(2)} MB). Maximum allowed size is 1.00 MB.`,
+      });
+      return;
+    }
+
+    try {
+      const safeLabel = (filename || 'pasted-input').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const { data, audit } = await guardrailInterceptor.executeReadOnly({
+        tool_name: 'data_file.analyze_readonly',
+        target_system: `upload/${safeLabel}`,
+        method: 'GET',
+        query: `GET /internal/data-analysis/parse?file=${safeLabel}&bytes=${byteSize}&mode=sandbox`,
+        executor: () => analyzeDataFile(content, filename),
+      });
+
+      if (!data.ok) {
+        res.status(400).json({ error: data.error, auditEntry: audit, auditSummary: guardrailInterceptor.getSummary() });
+        return;
+      }
+
+      res.status(200).json({
+        result: data.result,
+        auditEntry: audit,
+        auditSummary: guardrailInterceptor.getSummary(),
+        auditEntries: guardrailInterceptor.getEntries(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to analyze uploaded data file.',
+      });
+    }
+  });
+
+  app.post('/api/data-analysis/decision', (req, res) => {
+    const reportId =
+      typeof req.body?.reportId === 'string' ? req.body.reportId.trim().slice(0, 80) : '';
+    const rawDecision = String(req.body?.decision ?? '').toUpperCase();
+    const reviewerName =
+      typeof req.body?.reviewerName === 'string' ? req.body.reviewerName.trim().slice(0, 100) : '';
+    const notes =
+      typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 600) : '';
+
+    if (!reportId) {
+      res.status(400).json({ error: 'Missing analysis report ID.' });
+      return;
+    }
+    if (rawDecision !== 'APPROVE' && rawDecision !== 'REJECT' && rawDecision !== 'REQUEST_INFO') {
+      res.status(400).json({ error: 'Decision must be APPROVE, REJECT, or REQUEST_INFO.' });
+      return;
+    }
+
+    const safeReviewer = reviewerName || 'Operator';
+    const auditEntry = guardrailInterceptor.recordHumanDecision({
+      incidentId: reportId,
+      decision: rawDecision,
+      approverName: safeReviewer,
+      notes:
+        notes ||
+        (rawDecision === 'APPROVE'
+          ? 'Approved for manual handoff (zero changes executed).'
+          : rawDecision === 'REQUEST_INFO'
+            ? 'Requested additional evidence before deciding.'
+            : 'Rejected proposed draft.'),
+    });
+
+    const status =
+      rawDecision === 'APPROVE'
+        ? 'Approved (Manual Handoff Only)'
+        : rawDecision === 'REQUEST_INFO'
+          ? 'Information Requested'
+          : 'Rejected';
+
+    res.status(200).json({
+      approval: {
+        status,
+        reviewerName: safeReviewer,
+        notes: notes || null,
+        decidedAt: auditEntry.timestamp,
+        auditHash: auditEntry.entry_hash,
+        automatedExecution: false as const,
+        mutationsApplied: 0 as const,
+      },
       auditEntry,
       auditSummary: guardrailInterceptor.getSummary(),
       auditEntries: guardrailInterceptor.getEntries(),

@@ -159,14 +159,16 @@ class ReadOnlyGuardrailInterceptor {
 
   public recordHumanDecision(params: {
     incidentId: string;
-    decision: 'APPROVE' | 'REJECT';
+    decision: 'APPROVE' | 'REJECT' | 'REQUEST_INFO';
     approverName: string;
     notes: string;
   }): AuditEntry {
     const label =
       params.decision === 'APPROVE'
         ? 'APPROVED_FOR_MANUAL_HANDOFF'
-        : 'REJECTED_REANALYSIS_REQUESTED';
+        : params.decision === 'REQUEST_INFO'
+          ? 'INFO_REQUESTED_PENDING_REVIEW'
+          : 'REJECTED_REANALYSIS_REQUESTED';
     return this.appendEntry({
       call_id: this.nextCallId(),
       tool_name: 'human_gate.sign_off',

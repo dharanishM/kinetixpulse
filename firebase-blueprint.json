@@ -92,7 +92,14 @@
         },
         "scenario_id": {
           "type": "string",
-          "enum": ["cache-eviction", "unindexed-query", "payment-timeout", "custom-signal"]
+          "enum": [
+            "cache-eviction",
+            "unindexed-query",
+            "payment-timeout",
+            "upstream-rate-limit",
+            "ambiguous-signal",
+            "custom-signal"
+          ]
         },
         "scenario_title": {
           "type": "string",

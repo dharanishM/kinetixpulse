@@ -155,6 +155,134 @@ function buildDeterministicNarrative(scenario: ScenarioId): ScenarioNarrative {
     };
   }
 
+  if (scenario === 'upstream-rate-limit') {
+    return {
+      severity: 'CRITICAL',
+      what: 'Upstream PSP returned 44.5% HTTP 429 Too Many Requests responses, spiking API p99 latency from 96 ms to 2,340 ms (+2,338%) with 11.8% 5xx failures.',
+      where: {
+        service: 'payment-worker',
+        endpoint_or_table: 'psp.capture_api -> api.partner-psp.internal (HTTP 429)',
+        pod: 'pay-wrk-8a19c-p4k7w',
+        region: 'us-east-1b',
+      },
+      why: 'Config commit d4f12b9c disabled the local token bucket rate limiter and raised outbound concurrency (20 -> 120, cap 240 -> 1,500 rps). Observed outbound rate surged to 1,210 rps against the 250 rps upstream quota, exhausting token_bucket_remaining=0 with Retry-After: 4s and backing up checkout-service requests.',
+      confidenceBreakdown: [
+        {
+          label: 'Metric-log timestamp lock',
+          points: 39,
+          maxPoints: 40,
+          rationale: 'HTTP 429 logs and queue_backlog=318 coincided directly with the 404% outbound RPS burst.',
+          verified: true,
+        },
+        {
+          label: 'Commit diff correlation',
+          points: 35,
+          maxPoints: 35,
+          rationale: 'Commit d4f12b9c set tokenBucketEnabled=false and raised maxRequestsPerSecond to 1500 in config/pspRateLimiter.ts.',
+          verified: true,
+        },
+        {
+          label: 'Trace bottleneck confirmation',
+          points: 19,
+          maxPoints: 20,
+          rationale: 'Trace tr-62c9a18f isolates 3,920 ms inside psp.capture_api (429) on payment-worker.',
+          verified: true,
+        },
+        {
+          label: 'Red-herring elimination',
+          points: 5,
+          maxPoints: 5,
+          rationale: 'auth-service (21 ms p99) and postgres-primary (39% pool) both ruled out cleanly.',
+          verified: true,
+        },
+      ],
+      remediationSteps: [
+        {
+          priority: 'IMMEDIATE',
+          action: 'Revert commit d4f12b9c to re-enable tokenBucketEnabled=true with maxRequestsPerSecond=240 and maxConcurrency=20.',
+          expected_impact: 'Brings outbound traffic under the 250 rps partner quota and clears HTTP 429 storms within 60 seconds.',
+          requires_human_approval: true,
+        },
+        {
+          priority: 'SHORT_TERM',
+          action: 'Honor upstream Retry-After headers with jittered exponential backoff and adaptive queue shedding.',
+          expected_impact: 'Prevents queue backlog amplification during partner quota throttling windows.',
+          requires_human_approval: true,
+        },
+        {
+          priority: 'PREVENTIVE',
+          action: 'Add CI guardrail blocking rate-limiter bypasses without documented upstream quota increases.',
+          expected_impact: 'Stops accidental quota exhaustion deployments before reaching production.',
+          requires_human_approval: true,
+        },
+      ],
+    };
+  }
+
+  if (scenario === 'ambiguous-signal') {
+    return {
+      severity: 'HIGH',
+      what: 'Borderline API latency bump (465 ms p99) and 3.1% 5xx rate detected, but root cause cannot be isolated from incomplete telemetry.',
+      where: {
+        service: 'checkout-service',
+        endpoint_or_table: 'mixed routes (unlocalized — missing distributed traces)',
+        pod: 'checkout-6f4a1-r8v2n',
+        region: 'us-east-1b',
+      },
+      why: 'Only conflicting WARN logs were captured (including telemetry exporter queue drops), with no pinned ERROR log lines, zero distributed trace spans, unavailable DB pool diagnostics, and no recent deployment/config commit diff.',
+      confidenceBreakdown: [
+        {
+          label: 'Metric-log timestamp lock',
+          points: 30,
+          maxPoints: 40,
+          rationale: 'Borderline latency and 5xx bump confirmed at api-gateway, but no pinned ERROR logs exist.',
+          verified: true,
+        },
+        {
+          label: 'Commit diff correlation',
+          points: 30,
+          maxPoints: 35,
+          rationale: 'Deployment history check required for change attribution.',
+          verified: true,
+        },
+        {
+          label: 'Trace bottleneck confirmation',
+          points: 18,
+          maxPoints: 20,
+          rationale: 'Distributed trace spans required to isolate downstream fault hop.',
+          verified: true,
+        },
+        {
+          label: 'Red-herring elimination',
+          points: 5,
+          maxPoints: 5,
+          rationale: 'auth-service nominal at 2.4 ms avg JWT latency.',
+          verified: true,
+        },
+      ],
+      remediationSteps: [
+        {
+          priority: 'IMMEDIATE',
+          action: 'Do NOT apply code or config rollbacks yet. Restore missing telemetry exporters and collect fresh read-only traces, DB pool stats, and recent deployment diffs.',
+          expected_impact: 'Restores observability required to isolate the true failing dependency safely.',
+          requires_human_approval: true,
+        },
+        {
+          priority: 'SHORT_TERM',
+          action: 'Increase telemetry exporter queue buffer headroom on checkout-service to prevent dropped span batches.',
+          expected_impact: 'Eliminates blind spots during moderate latency spikes.',
+          requires_human_approval: true,
+        },
+        {
+          priority: 'PREVENTIVE',
+          action: 'Alert on missing trace/pg_stat_activity scrape health independently from SLO burn alerts.',
+          expected_impact: 'Ensures on-call engineers immediately spot blind telemetry windows.',
+          requires_human_approval: true,
+        },
+      ],
+    };
+  }
+
   return {
     severity: 'CRITICAL',
     what: 'Checkout authorization requests collapsed with 19.4% 504 errors and 3,120 ms p99 latency driven by a 4.9x outbound retry storm on payment-worker.',
@@ -246,26 +374,30 @@ function buildEvidencePins(bundle: InvestigationBundle): EvidencePin[] {
     });
   }
 
-  const slowSpan = bundle.traces.reduce((a, b) => (b.durationMs > a.durationMs ? b : a));
-  pins.push({
-    id: 'pin-trace-1',
-    type: 'TRACE',
-    label: `Critical span ${slowSpan.service}`,
-    reference: slowSpan.traceId,
-    service: slowSpan.service,
-    timestamp: new Date().toISOString(),
-    excerpt: `${slowSpan.operation} took ${slowSpan.durationMs} ms (${slowSpan.status}) — ${slowSpan.detail ?? 'bottleneck'}.`,
-  });
+  if (bundle.traces.length > 0) {
+    const slowSpan = bundle.traces.reduce((a, b) => (b.durationMs > a.durationMs ? b : a));
+    pins.push({
+      id: 'pin-trace-1',
+      type: 'TRACE',
+      label: `Critical span ${slowSpan.service}`,
+      reference: slowSpan.traceId,
+      service: slowSpan.service,
+      timestamp: new Date().toISOString(),
+      excerpt: `${slowSpan.operation} took ${slowSpan.durationMs} ms (${slowSpan.status}) — ${slowSpan.detail ?? 'bottleneck'}.`,
+    });
+  }
 
-  pins.push({
-    id: 'pin-commit-1',
-    type: 'COMMIT',
-    label: `Commit ${bundle.commitDiff.commitHash}`,
-    reference: bundle.commitDiff.repo,
-    service: bundle.commitDiff.service,
-    timestamp: bundle.commitDiff.timestamp,
-    excerpt: `${bundle.commitDiff.message} by ${bundle.commitDiff.author}.`,
-  });
+  if (bundle.commitDiff) {
+    pins.push({
+      id: 'pin-commit-1',
+      type: 'COMMIT',
+      label: `Commit ${bundle.commitDiff.commitHash}`,
+      reference: bundle.commitDiff.repo,
+      service: bundle.commitDiff.service,
+      timestamp: bundle.commitDiff.timestamp,
+      excerpt: `${bundle.commitDiff.message} by ${bundle.commitDiff.author}.`,
+    });
+  }
 
   return pins;
 }
@@ -274,10 +406,14 @@ function buildLevel2ApprovalPackage(
   scenario: ScenarioId | 'custom-signal',
   targetService: ServiceId,
   partialTelemetry: boolean,
+  missingEvidence: string[] = [],
 ): Level2ApprovalPackage {
-  const uncertaintyNote = partialTelemetry
-    ? 'Elevated uncertainty: telemetry window contains partial/noisy sampling gaps (missing trace spans and/or commit correlation). Human operator should verify live replica metrics before applying any change.'
-    : null;
+  const hasMissing = missingEvidence.length > 0;
+  const uncertaintyNote = hasMissing
+    ? `Missing telemetry prevents high-certainty attribution: ${missingEvidence.join('; ')}. Verify live signals read-only before applying any production change.`
+    : partialTelemetry
+      ? 'Elevated uncertainty: telemetry window contains partial/noisy sampling gaps (missing trace spans and/or commit correlation). Human operator should verify live replica metrics before applying any change.'
+      : null;
 
   if (scenario === 'cache-eviction') {
     const riskLevel: RiskLevel = partialTelemetry ? 'HIGH RISK' : 'MEDIUM RISK';
@@ -454,8 +590,124 @@ export const pspRetryConfig = {
     };
   }
 
+  if (scenario === 'upstream-rate-limit') {
+    const riskLevel: RiskLevel = partialTelemetry || hasMissing ? 'HIGH RISK' : 'MEDIUM RISK';
+    return {
+      proposed_remediation: {
+        summary: 'Revert commit d4f12b9c on payment-worker to re-enable the local token bucket rate limiter (240 rps, maxConcurrency 20).',
+        target_system: 'payment-worker · config/pspRateLimiter.ts',
+        draft_type: 'CONFIG',
+        draft_artifact: `// PROPOSAL ONLY — DO NOT AUTO-EXECUTE
+// Target repo: acme/payment-worker (revert d4f12b9c)
+export const pspLimiterConfig = {
+  tokenBucketEnabled: true,
+  maxRequestsPerSecond: 240,
+  maxConcurrency: 20,
+};`,
+        stamp: 'PROPOSAL ONLY — ZERO MUTATIONS APPLIED',
+        executed: false,
+      },
+      impact_analysis: {
+        expected_user_impact: 'Stops HTTP 429 bursts against api.partner-psp.internal and restores checkout payment captures.',
+        latency_recovery_estimate: '2,340 ms → ~118 ms p99 (-95%)',
+        error_rate_recovery_estimate: '11.8% → <0.35% 5xx (-97%)',
+        blast_radius_services: ['api-gateway', 'checkout-service', 'payment-worker'],
+        estimated_recovery_window: '60–90 seconds after manual rollout',
+      },
+      risk_assessment: {
+        level: riskLevel,
+        side_effects: [
+          'Capping outbound RPS at 240/s may briefly queue bursty payment captures during peak checkout waves.',
+          'Any queued requests must drain safely without triggering duplicate charges (idempotency keys required).',
+        ],
+        downstream_dependencies: ['payment-worker', 'checkout-service', 'api-gateway'],
+        uncertainty_note: uncertaintyNote,
+      },
+      validation_approach: {
+        health_checks: [
+          'Confirm HTTP 429 rate from api.partner-psp.internal drops to 0% for 3 consecutive minutes.',
+          'Verify payment-worker queue_backlog drains below 20 requests and checkout 503s stop.',
+        ],
+        metrics_to_watch: ['psp_http_429_rate (0%)', 'outbound_request_rps (<= 240/s)', 'api-gateway p99 latency (< 160 ms)'],
+        readonly_queries: [
+          'GET /api/v1/query?query=rate(psp_http_responses_total{status="429"}[2m])',
+          'GET /api/v1/query?query=rate(psp_outbound_requests_total{service="payment-worker"}[2m])',
+          'GET /loki/api/v1/query_range?query={service="payment-worker"}|="token_bucket"&limit=20',
+        ],
+      },
+      rollback_considerations: {
+        failure_triggers: [
+          'Payment capture queue backlog grows > 500 requests for more than 3 minutes after applying 240 rps cap.',
+          'Partner PSP quota remains exhausted with persistent Retry-After > 10s.',
+        ],
+        steps: [
+          'Temporarily pause non-critical batch settlements via manual feature flag while keeping interactive checkouts prioritized.',
+          'Confirm active contractual quota ceiling with partner PSP before increasing maxRequestsPerSecond above 240.',
+          'If secondary PSP region is configured, shift overflow traffic manually with idempotency checks.',
+        ],
+      },
+    };
+  }
+
+  if (scenario === 'ambiguous-signal') {
+    return {
+      proposed_remediation: {
+        summary: 'HOLD mutation — restore missing read-only telemetry exporters (traces, DB stats, and deployment feed) to pinpoint root cause before making changes.',
+        target_system: 'observability pipeline (Tempo / pg_stat_activity / git feed)',
+        draft_type: 'CLI',
+        draft_artifact: `# PROPOSAL ONLY — ZERO MUTATIONS APPLIED
+# Read-only diagnostic checklist before any rollback/scaling decision:
+# 1. Inspect telemetry exporter queue health on checkout-service
+# 2. Query pg_stat_activity on a read replica once metrics scrape resumes
+# 3. Verify recent deployments across api-gateway, checkout-service, and payment-worker`,
+        stamp: 'PROPOSAL ONLY — ZERO MUTATIONS APPLIED',
+        executed: false,
+      },
+      impact_analysis: {
+        expected_user_impact: 'No production change proposed yet; prevents blind rollback while isolating borderline 465 ms p99 latency.',
+        latency_recovery_estimate: 'Pending root-cause confirmation (current: 465 ms p99)',
+        error_rate_recovery_estimate: 'Pending root-cause confirmation (current: 3.1% 5xx)',
+        blast_radius_services: ['api-gateway', 'checkout-service'],
+        estimated_recovery_window: 'Re-evaluate immediately after missing telemetry is restored',
+      },
+      risk_assessment: {
+        level: 'HIGH RISK',
+        side_effects: [
+          'Applying an unverified rollback without trace or commit correlation risks worsening an unrelated subsystem.',
+          'Delayed fault isolation may allow borderline latency drift to persist until observability recovers.',
+        ],
+        downstream_dependencies: ['api-gateway', 'checkout-service', 'postgres-primary'],
+        uncertainty_note:
+          uncertaintyNote ??
+          'Missing trace, commit, DB pool, and pinned ERROR log evidence prevents confident remediation selection.',
+      },
+      validation_approach: {
+        health_checks: [
+          'Confirm distributed trace spans flow from Tempo for checkout-service.',
+          'Verify pg_stat_activity scrape returns non-null active connection counts.',
+        ],
+        metrics_to_watch: ['otel_exporter_dropped_spans_total (0)', 'api-gateway p99 latency (< 320 ms)', '5xx error rate (< 2.5%)'],
+        readonly_queries: [
+          'GET /api/traces/slowest?min_duration=250ms&limit=10',
+          "SELECT state, wait_event, count(*) FROM pg_stat_activity WHERE datname = 'orders_prod' GROUP BY state, wait_event;",
+          'GET /loki/api/v1/query_range?query={service="checkout-service"}|="exporter"&limit=25',
+        ],
+      },
+      rollback_considerations: {
+        failure_triggers: [
+          'API p99 latency exceeds 1,000 ms or 5xx error rate surpasses 5% while telemetry remains missing.',
+        ],
+        steps: [
+          'Escalate immediately to on-call SRE lead for manual host/cluster inspection.',
+          'Only roll back the most recent verified production release after confirming exact timestamp overlap.',
+          'Re-run Abyssal RCA once traces, logs, and DB metrics are restored.',
+        ],
+      },
+    };
+  }
+
   // Custom pasted signal package
-  const riskLevel: RiskLevel = partialTelemetry ? 'HIGH RISK' : 'MEDIUM RISK';
+  const riskLevel: RiskLevel = partialTelemetry || hasMissing ? 'HIGH RISK' : 'MEDIUM RISK';
   return {
     proposed_remediation: {
       summary: `Apply targeted read-verified mitigation on ${targetService} after confirming the pasted signal signature against live deployment history.`,
@@ -585,31 +837,98 @@ export async function synthesizeDiagnosis(
     }
   }
 
-  // Apply calibrated uncertainty adjustment when telemetry is partial/noisy
-  const calibratedBreakdown: ConfidenceFactor[] = partialTelemetry
-    ? narrative.confidenceBreakdown.map((factor, idx) => {
-        if (idx === 0) {
-          return {
-            ...factor,
-            points: Math.max(18, factor.points - 14),
-            rationale: `Partial sampling gap detected in metric-log window — ${factor.rationale}`,
-            verified: false,
-          };
-        }
-        if (idx === 2) {
-          return {
-            ...factor,
-            points: Math.max(6, factor.points - 12),
-            rationale: 'Noisy/missing distributed trace spans lowered confirmation strength.',
-            verified: false,
-          };
-        }
+  // Dynamically calibrate confidence directly from actual evidence completeness
+  const hasPinnedLogs = bundle.logs.some((l) => Boolean(l.evidencePin));
+  const hasTraces = bundle.traces.length > 0;
+  const hasCorrelatedCommit = Boolean(bundle.commitDiff && bundle.commitDiff.correlated);
+  const dbUnavailable =
+    bundle.dbDiagnostics.maxConnections === 0 ||
+    bundle.dbDiagnostics.topWaitEvent === 'MISSING_TELEMETRY' ||
+    bundle.metricDeltas.some((m) => m.observed === 'UNAVAILABLE');
+  const hasEliminations = bundle.ruledOut.length > 0;
+
+  const missingEvidence = [...bundle.missingEvidence];
+  if (!hasPinnedLogs && !missingEvidence.some((m) => m.toLowerCase().includes('error log'))) {
+    missingEvidence.push('Pinned root-cause ERROR log lines');
+  }
+  if (!hasTraces && !missingEvidence.some((m) => m.toLowerCase().includes('trace'))) {
+    missingEvidence.push('Distributed trace spans');
+  }
+  if (!hasCorrelatedCommit && !missingEvidence.some((m) => m.toLowerCase().includes('commit'))) {
+    missingEvidence.push(
+      bundle.commitDiff ? 'Correlated deployment / config diff' : 'Recent deployment / config commit diff',
+    );
+  }
+  if (dbUnavailable && !missingEvidence.some((m) => m.toLowerCase().includes('db') || m.toLowerCase().includes('database'))) {
+    missingEvidence.push('Database connection pool diagnostics');
+  }
+
+  let calibratedBreakdown: ConfidenceFactor[] = narrative.confidenceBreakdown.map((factor, idx) => {
+    if (idx === 0 && (!hasPinnedLogs || dbUnavailable)) {
+      const reduced = hasPinnedLogs ? Math.max(8, factor.points - 8) : dbUnavailable ? 10 : 14;
+      return {
+        ...factor,
+        points: Math.min(factor.points, reduced),
+        rationale: !hasPinnedLogs
+          ? 'No pinned ERROR log lines returned; signal lock relies on sparse/ambiguous metrics.'
+          : 'DB pool telemetry unavailable; metric-log lock partially degraded.',
+        verified: false,
+      };
+    }
+    if (idx === 1 && !hasCorrelatedCommit) {
+      return {
+        ...factor,
+        points: bundle.commitDiff ? 5 : 0,
+        rationale: bundle.commitDiff
+          ? `Commit ${bundle.commitDiff.commitHash} is unrelated to the observed anomaly.`
+          : 'No deployment or config commit diff available for correlation.',
+        verified: false,
+      };
+    }
+    if (idx === 2 && !hasTraces) {
+      return {
+        ...factor,
+        points: 0,
+        rationale: 'Tempo returned 0 distributed trace spans for the incident window.',
+        verified: false,
+      };
+    }
+    if (idx === 3 && !hasEliminations) {
+      return {
+        ...factor,
+        points: 0,
+        rationale: 'Insufficient telemetry to conclusively eliminate alternative hypotheses.',
+        verified: false,
+      };
+    }
+    return factor;
+  });
+
+  // Apply additional uncertainty adjustment when partial telemetry mode is explicitly toggled
+  if (partialTelemetry) {
+    calibratedBreakdown = calibratedBreakdown.map((factor, idx) => {
+      if (idx === 0) {
         return {
           ...factor,
-          points: Math.max(2, factor.points - 8),
+          points: Math.max(4, Math.min(factor.points, 24) - 6),
+          rationale: `Partial sampling gap detected in metric-log window — ${factor.rationale}`,
+          verified: false,
         };
-      })
-    : narrative.confidenceBreakdown;
+      }
+      if (idx === 2) {
+        return {
+          ...factor,
+          points: Math.max(0, factor.points - 12),
+          rationale: 'Noisy/missing distributed trace spans lowered confirmation strength.',
+          verified: false,
+        };
+      }
+      return {
+        ...factor,
+        points: Math.max(0, factor.points - 8),
+      };
+    });
+  }
 
   const confidenceScore = Math.min(
     100,
@@ -624,6 +943,13 @@ export async function synthesizeDiagnosis(
   const mttdMs = timings?.mttdMs ?? 118 + Math.floor(Math.random() * 44);
   const mttiMs = timings?.mttiMs ?? 2940 + Math.floor(Math.random() * 380);
 
+  const whyWithMissing =
+    missingEvidence.length > 0
+      ? `${narrative.why} Missing evidence: ${missingEvidence.join('; ')}. (Calibrated confidence: ${confidenceScore}% — manual verification required.)`
+      : partialTelemetry
+        ? `${narrative.why} (Note: Partial/noisy telemetry lowered automated certainty to ${confidenceScore}%; manual verification required.)`
+        : narrative.why;
+
   return {
     incident_id: `INC-2026-${incidentNum}`,
     scenario_id: bundle.scenario,
@@ -632,16 +958,15 @@ export async function synthesizeDiagnosis(
     severity: narrative.severity,
     synthesis_engine: synthesisEngine,
     read_only: true,
-    partial_telemetry: partialTelemetry,
+    partial_telemetry: partialTelemetry || missingEvidence.length > 0,
     mttd_ms: mttdMs,
     mtti_ms: mttiMs,
     what: narrative.what,
     where: narrative.where,
-    why: partialTelemetry
-      ? `${narrative.why} (Note: Partial/noisy telemetry lowered automated certainty to ${confidenceScore}%; manual verification required.)`
-      : narrative.why,
+    why: whyWithMissing,
     confidence_score: confidenceScore,
     confidence_breakdown: calibratedBreakdown,
+    missing_evidence: missingEvidence.length > 0 ? missingEvidence : undefined,
     evidence_pins: buildEvidencePins(bundle),
     ruled_out: bundle.ruledOut,
     remediation_steps: narrative.remediationSteps,
@@ -661,6 +986,7 @@ export async function synthesizeDiagnosis(
       bundle.scenario,
       narrative.where.service,
       partialTelemetry,
+      missingEvidence,
     ),
     human_approval: {
       status: 'STOPPED_AT_HUMAN_APPROVAL_GATE',

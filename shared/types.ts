@@ -8,7 +8,10 @@ export type ServiceId =
 export type ScenarioId =
   | 'cache-eviction'
   | 'unindexed-query'
-  | 'payment-timeout';
+  | 'payment-timeout'
+  | 'upstream-rate-limit'
+  | 'ambiguous-signal'
+  | 'healthy-baseline';
 
 export type HealthState = 'healthy' | 'investigating' | 'degraded' | 'critical';
 
@@ -238,6 +241,7 @@ export interface RCADossier {
   why: string;
   confidence_score: number;
   confidence_breakdown: ConfidenceFactor[];
+  missing_evidence?: string[];
   evidence_pins: EvidencePin[];
   ruled_out: Array<{
     service: ServiceId;

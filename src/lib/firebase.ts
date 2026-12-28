@@ -11,6 +11,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -224,47 +225,72 @@ export const BOOTSTRAPPED_ADMIN_EMAIL = 'dharanish.gt650@gmail.com';
 // 1. User Profile CRUD (/users/{uid})
 // ---------------------------------------------------------------------------
 
+const inFlightProfileSyncs = new Map<string, Promise<void>>();
+
 export async function upsertUserProfile(
   user: User,
   providerOverride?: 'google.com' | 'password',
 ): Promise<void> {
-  const path = `users/${user.uid}`;
-  const ref = doc(db, 'users', user.uid);
-  const email = clampStr(user.email, 320);
-  if (!email) return;
-
-  const displayName =
-    clampStr(user.displayName?.trim() || email.split('@')[0], 120, 'Operator') || 'Operator';
-  const photoURL = user.photoURL ? clampStr(user.photoURL, 1000) : undefined;
-  const provider: 'google.com' | 'password' =
-    providerOverride ??
-    (user.providerData.some((p) => p.providerId === 'google.com') ? 'google.com' : 'password');
-
-  try {
-    const existingSnap = await getDoc(ref);
-    if (!existingSnap.exists()) {
-      const payload: Record<string, unknown> = {
-        uid: user.uid,
-        email,
-        displayName,
-        provider,
-        role: 'operator',
-        createdAt: serverTimestamp(),
-        lastLoginAt: serverTimestamp(),
-      };
-      if (photoURL) payload.photoURL = photoURL;
-      await setDoc(ref, payload);
-    } else {
-      const updatePayload: Record<string, unknown> = {
-        displayName,
-        lastLoginAt: serverTimestamp(),
-      };
-      if (photoURL) updatePayload.photoURL = photoURL;
-      await updateDoc(ref, updatePayload);
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+  const existingFlight = inFlightProfileSyncs.get(user.uid);
+  if (existingFlight) {
+    return existingFlight;
   }
+
+  const syncPromise = (async () => {
+    const path = `users/${user.uid}`;
+    const ref = doc(db, 'users', user.uid);
+    const email = clampStr(user.email, 320);
+    if (!email) return;
+
+    const displayName =
+      clampStr(user.displayName?.trim() || email.split('@')[0], 120, 'Operator') || 'Operator';
+    const photoURL = user.photoURL ? clampStr(user.photoURL, 1000) : undefined;
+    const provider: 'google.com' | 'password' =
+      providerOverride ??
+      (user.providerData.some((p) => p.providerId === 'google.com') ? 'google.com' : 'password');
+
+    let currentOp: OperationType = OperationType.WRITE;
+    try {
+      await runTransaction(db, async (tx) => {
+        currentOp = OperationType.GET;
+        const existingSnap = await tx.get(ref);
+        if (!existingSnap.exists()) {
+          currentOp = OperationType.CREATE;
+          const payload: Record<string, unknown> = {
+            uid: user.uid,
+            email,
+            displayName,
+            provider,
+            role: 'operator',
+            createdAt: serverTimestamp(),
+            lastLoginAt: serverTimestamp(),
+          };
+          if (photoURL) payload.photoURL = photoURL;
+          tx.set(ref, payload);
+        } else {
+          currentOp = OperationType.UPDATE;
+          const existingData = existingSnap.data();
+          const updatePayload: Record<string, unknown> = {
+            lastLoginAt: serverTimestamp(),
+          };
+          if (existingData.displayName !== displayName) {
+            updatePayload.displayName = displayName;
+          }
+          if (photoURL && existingData.photoURL !== photoURL) {
+            updatePayload.photoURL = photoURL;
+          }
+          tx.update(ref, updatePayload);
+        }
+      });
+    } catch (error) {
+      handleFirestoreError(error, currentOp, path);
+    }
+  })().finally(() => {
+    inFlightProfileSyncs.delete(user.uid);
+  });
+
+  inFlightProfileSyncs.set(user.uid, syncPromise);
+  return syncPromise;
 }
 
 export async function checkIsAdmin(user: User | null): Promise<boolean> {

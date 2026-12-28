@@ -284,6 +284,20 @@ export function ForensicDossier({ dossier, isInvestigating }: ForensicDossierPro
         </div>
       </div>
 
+      {/* Missing Evidence Callout (only rendered when real telemetry gaps are detected) */}
+      {dossier.missing_evidence && dossier.missing_evidence.length > 0 && (
+        <div className="mt-3 rounded-md border border-[#FFB703]/40 bg-[#1a1303]/85 p-3">
+          <div className="font-mono text-[10px] font-semibold tracking-wider text-[#FFB703]">
+            MISSING / UNAVAILABLE EVIDENCE ({dossier.missing_evidence.length})
+          </div>
+          <ul className="mt-1.5 list-disc space-y-1 pl-4 font-mono text-[11px] text-[#F2DFB3]">
+            {dossier.missing_evidence.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Forensic Evidence Pins */}
       <div className="mt-3.5">
         <div className="mb-2 flex items-center justify-between">
