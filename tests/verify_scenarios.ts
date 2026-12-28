@@ -242,7 +242,7 @@ async function main() {
   }
   assert.equal(blockedMutation, true, 'Read-only firewall failed to block DDL mutation');
 
-  console.log('\n=== ABYSSAL RCA END-TO-END VERIFICATION ===\n');
+  console.log('\n=== KINETIX PULSE END-TO-END VERIFICATION ===\n');
   for (const r of results) {
     console.log(
       `[${r.pass ? 'PASS' : 'FAIL'}] ${r.caseLabel}\n` +

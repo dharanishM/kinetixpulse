@@ -78,7 +78,7 @@ export function SonarHeader({
             <Radar className="h-4.5 w-4.5" />
           </div>
           <span className="text-base font-bold tracking-tight text-[#E6F8EC] whitespace-nowrap">
-            Abyssal RCA
+            Kinetix Pulse
           </span>
           <span className="hidden text-[#00FF66]/35 sm:inline" aria-hidden="true">
             ·

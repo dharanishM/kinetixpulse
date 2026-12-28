@@ -1,6 +1,6 @@
-# Abyssal RCA — Autonomous Read-Only Root Cause Analysis Agent
+# Kinetix Pulse — Autonomous Read-Only Root Cause Analysis Agent
 
-**Abyssal RCA** is a full-stack, strictly read-only AI Root Cause Analysis platform designed around an **Observe -> Investigate -> Diagnose** multi-agent pipeline and a **Tactical Forensic Sonar** interface.
+**Kinetix Pulse** is a full-stack, strictly read-only AI Root Cause Analysis platform designed around an **Observe -> Investigate -> Diagnose** multi-agent pipeline and a **Tactical Forensic Sonar** interface.
 
 It works out-of-the-box with built-in telemetry simulation (zero external setup required) and optionally integrates server-side **Gemini** synthesis (`GEMINI_API_KEY`) via `@google/genai` Interactions API when configured.
 
@@ -10,7 +10,7 @@ It works out-of-the-box with built-in telemetry simulation (zero external setup 
 
 ```text
 +-----------------------------------------------------------------------------+
-|                        ABYSSAL FORENSIC SONAR UI                            |
+|                    KINETIX PULSE FORENSIC SONAR UI                          |
 |  [Top Sonar Command Bar]  [Read-Only Airgap Shield]  [Fault Simulator]      |
 |  [5-Node Topology Radar]  [Live Recharts Telemetry]  [Reasoning Trace]      |
 |  [Forensic Dossier + Confidence Ring + MD/JSON Export]  [Audit Inspector]   |

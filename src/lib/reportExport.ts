@@ -52,7 +52,7 @@ export function exportIncidentsCsv(records: PersistedIncidentRecord[]): void {
     r.updatedAtIso,
   ]);
   const csv = [header, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
-  triggerDownload(csv, `abyssal-incidents-report-${Date.now()}.csv`, 'text/csv;charset=utf-8');
+  triggerDownload(csv, `kinetix-pulse-incidents-report-${Date.now()}.csv`, 'text/csv;charset=utf-8');
 }
 
 export function exportAuditCsv(entries: PersistedAuditEntry[]): void {
@@ -81,7 +81,7 @@ export function exportAuditCsv(entries: PersistedAuditEntry[]): void {
     e.timestamp,
   ]);
   const csv = [header, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
-  triggerDownload(csv, `abyssal-audit-report-${Date.now()}.csv`, 'text/csv;charset=utf-8');
+  triggerDownload(csv, `kinetix-pulse-audit-report-${Date.now()}.csv`, 'text/csv;charset=utf-8');
 }
 
 export function exportSignalsCsv(signals: PersistedCustomSignal[]): void {
@@ -96,7 +96,7 @@ export function exportSignalsCsv(signals: PersistedCustomSignal[]): void {
     s.updatedAtIso,
   ]);
   const csv = [header, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
-  triggerDownload(csv, `abyssal-signals-report-${Date.now()}.csv`, 'text/csv;charset=utf-8');
+  triggerDownload(csv, `kinetix-pulse-signals-report-${Date.now()}.csv`, 'text/csv;charset=utf-8');
 }
 
 export function exportJsonReport(filenamePrefix: string, data: unknown): void {
@@ -130,7 +130,7 @@ export function exportAnalyticsMarkdown(summary: {
   recentActivities: PersistedActivityLog[];
 }): void {
   const lines = [
-    `# Abyssal RCA — Live Firestore Analytics Report`,
+    `# Kinetix Pulse — Live Firestore Analytics Report`,
     ``,
     `- **Generated:** ${new Date().toISOString()}`,
     `- **Access Scope:** ${summary.scopeLabel}`,
@@ -156,7 +156,7 @@ export function exportAnalyticsMarkdown(summary: {
 
   triggerDownload(
     lines.join('\n'),
-    `abyssal-analytics-report-${Date.now()}.md`,
+    `kinetix-pulse-analytics-report-${Date.now()}.md`,
     'text/markdown;charset=utf-8',
   );
 }

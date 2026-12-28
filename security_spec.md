@@ -1,4 +1,4 @@
-# Abyssal RCA — Firestore Security Specification (Phase 0 TDD)
+# Kinetix Pulse — Firestore Security Specification (Phase 0 TDD)
 
 ## 1. Data Invariants
 

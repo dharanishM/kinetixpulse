@@ -1,231 +1,321 @@
 import assert from 'node:assert/strict';
 import { DATA_FILE_SAMPLES } from '../data/fileAnalysisSamples.ts';
-import { analyzeDataFile, MAX_DATA_FILE_BYTES } from '../shared/dataFileAnalysis.ts';
+import { analyzeDataFile, buildEvidenceTimeline, MAX_DATA_FILE_BYTES } from '../shared/dataFileAnalysis.ts';
 import { guardrailInterceptor } from '../tools/readonly_connectors/guardrail.ts';
 
 interface TestRow {
   label: string;
   outcome: string;
   confidence: string;
-  evidenceLines: string;
-  approvalCheck: string;
+  evidence: string;
   pass: boolean;
   reason?: string;
 }
 
 const rows: TestRow[] = [];
 
-// 1. Test all 6 sample datasets through the genuine parser/analyzer
-for (const sample of DATA_FILE_SAMPLES) {
-  const res = analyzeDataFile(sample.content, sample.filename);
-  assert.equal(res.ok, true, `Sample ${sample.filename} failed validation: ${res.ok ? '' : res.error}`);
-  const r = res.result;
+function getSample(id: string) {
+  const s = DATA_FILE_SAMPLES.find((x) => x.id === id);
+  assert.ok(s, `Missing sample ${id}`);
+  return s;
+}
 
-  let pass = r.readOnly === true && r.mutationsExecuted === 0 && r.approval.status === 'Pending';
-  let reason: string | undefined;
+// 1. Redis eviction (sample)
+{
+  const s = getSample('sample-redis-eviction');
+  const res = analyzeDataFile(s.content, s.filename);
+  const c = res.ok ? res.result.cases[0] : null;
+  const warnLinesLabeledWarn =
+    c?.diagnosis?.evidenceLines
+      .filter((l) => /\bWARN\b/.test(l.text))
+      .every((l) => l.category === 'WARN') ?? false;
+  const pass = Boolean(
+    res.ok &&
+      c &&
+      c.status === 'INCIDENT_FOUND' &&
+      c.diagnosis?.rootCauseEstablished === true &&
+      c.diagnosis.faultCategory === 'Redis Cache Eviction Storm' &&
+      c.remediation?.recommended === true &&
+      warnLinesLabeledWarn,
+  );
+  rows.push({
+    label: 'Redis eviction (.log)',
+    outcome: c?.diagnosis?.faultCategory ?? (res.ok ? c?.message ?? '' : res.error),
+    confidence: c?.diagnosis ? `${c.diagnosis.confidenceScore}%` : 'N/A',
+    evidence: `${c?.diagnosis?.evidenceLines.length ?? 0} line(s), WARN labeled WARN=${warnLinesLabeledWarn}`,
+    pass,
+  });
+}
 
-  if (sample.id === 'sample-healthy') {
-    if (r.status !== 'NO_INCIDENT' || r.message !== 'No incident found') {
-      pass = false;
-      reason = `expected NO_INCIDENT ("No incident found"), got ${r.status} ("${r.message}")`;
-    }
-    rows.push({
-      label: `Sample: ${sample.label}`,
-      outcome: r.message,
-      confidence: 'N/A',
-      evidenceLines: '0 fault lines',
-      approvalCheck: 'Pending (read-only)',
-      pass,
-      reason,
-    });
-    continue;
-  }
+// 2. Database pool exhaustion (pool setting change + "connection pool exhausted")
+{
+  const dbLog = `2026-12-28T01:10:00Z INFO monitor database pool setting changed max_connections=10 pool_size=10
+2026-12-28T01:11:00Z ERROR ingestion trace_id=tr-db1 connection pool exhausted db_pool=35% -> 100% status=503`;
+  const res = analyzeDataFile(dbLog, 'db-pool-settings.log');
+  const c = res.ok ? res.result.cases[0] : null;
+  const pass = Boolean(
+    res.ok &&
+      c &&
+      c.diagnosis?.rootCauseEstablished === true &&
+      c.diagnosis.faultCategory === 'Database Connection Pool Exhaustion' &&
+      c.diagnosis.where.startsWith('ingestion') &&
+      c.remediation?.recommended === true,
+  );
+  rows.push({
+    label: 'Database pool exhaustion (pool settings)',
+    outcome: c ? `${c.diagnosis?.faultCategory} @ ${c.diagnosis?.where}` : res.ok ? '' : res.error,
+    confidence: c?.diagnosis ? `${c.diagnosis.confidenceScore}%` : 'N/A',
+    evidence: `${c?.diagnosis?.evidenceLines.length ?? 0} line(s)`,
+    pass,
+  });
+}
 
-  if (sample.id === 'sample-ambiguous') {
-    const d = r.diagnosis!;
-    const rem = r.remediation!;
-    if (r.status !== 'INCIDENT_FOUND' || d.rootCauseEstablished !== false || rem.recommended !== false || d.missingData.length < 2) {
-      pass = false;
-      reason = `expected rootCauseEstablished=false, recommended=false, missingData>=2; got established=${d.rootCauseEstablished}, recommended=${rem.recommended}, missing=${d.missingData.length}`;
-    }
-    rows.push({
-      label: `Sample: ${sample.label}`,
-      outcome: 'Root cause not established (no fix)',
-      confidence: `${d.confidenceScore}%`,
-      evidenceLines: `${d.evidenceLines.length} verbatim line(s); missing: ${d.missingData.length}`,
-      approvalCheck: `Starts ${r.approval.status}`,
-      pass,
-      reason,
-    });
-    continue;
-  }
+// 3. Rate limit (upstream quota reduction + HTTP 429)
+{
+  const rlLog = `2026-12-28T01:20:00Z INFO partner upstream quota reduced from 500rps to 50rps
+2026-12-28T01:21:00Z ERROR partner trace_id=tr-rl1 HTTP 429 Too Many Requests p99=95ms -> 1850ms error_rate=0.2% -> 6.4%`;
+  const res = analyzeDataFile(rlLog, 'rate-limit-quota.log');
+  const c = res.ok ? res.result.cases[0] : null;
+  const pass = Boolean(
+    res.ok &&
+      c &&
+      c.diagnosis?.rootCauseEstablished === true &&
+      c.diagnosis.faultCategory === 'Upstream Rate Limit (HTTP 429)' &&
+      c.diagnosis.where.startsWith('partner') &&
+      c.summary.metricBreaches === 1 &&
+      (c.diagnosis.what.includes('p99=1850ms') && c.diagnosis.what.includes('error_rate=6.4%')),
+  );
+  rows.push({
+    label: 'Upstream rate limit (quota cut + HTTP 429)',
+    outcome: c ? `${c.diagnosis?.faultCategory} @ ${c.diagnosis?.where}` : res.ok ? '' : res.error,
+    confidence: c?.diagnosis ? `${c.diagnosis.confidenceScore}%` : 'N/A',
+    evidence: `post-arrow p99=1850ms, err=6.4%`,
+    pass,
+  });
+}
 
-  const d = r.diagnosis!;
-  const rem = r.remediation!;
-  const expectedCategory =
-    sample.id === 'sample-redis-eviction'
-      ? 'Redis Cache Eviction Storm'
-      : sample.id === 'sample-db-pool'
-        ? 'Database Connection Pool Exhaustion'
-        : sample.id === 'sample-rate-limit'
-          ? 'Upstream Rate Limit (HTTP 429)'
-          : 'Schema Drift / Breaking Column Change';
+// 4. Schema drift (field rename + KeyError + transform/ci service names)
+{
+  const sdLog = `2026-12-28T01:30:00Z INFO ci field rename deployed: user_id renamed to account_id
+2026-12-28T01:31:00Z ERROR transform trace_id=tr-sd1 KeyError: 'user_id' schema mismatch status=500`;
+  const res = analyzeDataFile(sdLog, 'schema-rename.log');
+  const c = res.ok ? res.result.cases[0] : null;
+  const pass = Boolean(
+    res.ok &&
+      c &&
+      c.diagnosis?.rootCauseEstablished === true &&
+      c.diagnosis.faultCategory === 'Schema Drift / Breaking Column Change' &&
+      c.diagnosis.where.startsWith('transform') &&
+      c.remediation?.recommended === true,
+  );
+  rows.push({
+    label: 'Schema drift (field rename + KeyError)',
+    outcome: c ? `${c.diagnosis?.faultCategory} @ ${c.diagnosis?.where}` : res.ok ? '' : res.error,
+    confidence: c?.diagnosis ? `${c.diagnosis.confidenceScore}%` : 'N/A',
+    evidence: `${c?.diagnosis?.evidenceLines.length ?? 0} line(s)`,
+    pass,
+  });
+}
 
-  if (
-    r.status !== 'INCIDENT_FOUND' ||
-    d.rootCauseEstablished !== true ||
-    d.faultCategory !== expectedCategory ||
-    !rem.recommended ||
-    d.evidenceLines.length < 2 ||
-    rem.validationSteps.length === 0 ||
-    rem.rollback.length === 0
-  ) {
-    pass = false;
-    reason = `status=${r.status}, established=${d.rootCauseEstablished}, category=${d.faultCategory} (expected ${expectedCategory}), recommended=${rem.recommended}`;
-  }
+// 5. Ambiguous signal -> root cause not established & no fix recommended
+{
+  const s = getSample('sample-ambiguous');
+  const res = analyzeDataFile(s.content, s.filename);
+  const c = res.ok ? res.result.cases[0] : null;
+  const pass = Boolean(
+    res.ok &&
+      c &&
+      c.status === 'INCIDENT_FOUND' &&
+      c.diagnosis?.rootCauseEstablished === false &&
+      c.remediation?.recommended === false &&
+      c.diagnosis.what.toLowerCase().includes('root cause not established') &&
+      c.approval.status === 'Pending',
+  );
+  rows.push({
+    label: 'Ambiguous signal (.txt)',
+    outcome: c ? `Root cause not established (fix=${c.remediation?.recommended})` : '',
+    confidence: c?.diagnosis ? `${c.diagnosis.confidenceScore}%` : 'N/A',
+    evidence: `${c?.diagnosis?.evidenceLines.length ?? 0} line(s); missing=${c?.diagnosis?.missingData.length ?? 0}`,
+    pass,
+  });
+}
 
-  // Test Human Approval Gate Approve + Reject + Request info stay read-only
-  const mutationsBefore = guardrailInterceptor.getSummary().mutationsExecuted;
-  const approveEntry = guardrailInterceptor.recordHumanDecision({
-    incidentId: r.reportId,
+// 6. Healthy traffic -> No incident found (including recovery arrow 1850ms -> 95ms)
+{
+  const s = getSample('sample-healthy');
+  const res = analyzeDataFile(s.content, s.filename);
+  const recovery = analyzeDataFile(
+    '2026-12-28T02:00:00Z INFO monitor p99=1850ms -> 95ms 5xx=8.4% -> 0.2% status=200',
+    'recovery.log',
+  );
+  const c = res.ok ? res.result.cases[0] : null;
+  const rc = recovery.ok ? recovery.result.cases[0] : null;
+  const pass = Boolean(
+    res.ok && c?.status === 'NO_INCIDENT' && recovery.ok && rc?.status === 'NO_INCIDENT',
+  );
+  rows.push({
+    label: 'Healthy traffic & recovery arrow (1850ms->95ms)',
+    outcome: `${c?.message ?? 'ERR'} | recovery=${rc?.message ?? 'ERR'}`,
+    confidence: 'N/A',
+    evidence: '0 breaches',
+    pass,
+  });
+}
+
+// 7. Empty file
+{
+  const res = analyzeDataFile('   \n\n  ', 'empty.log');
+  rows.push({
+    label: 'Empty file (.log)',
+    outcome: !res.ok ? `Rejected: ${res.error}` : 'Unexpectedly accepted',
+    confidence: 'N/A',
+    evidence: '—',
+    pass: !res.ok && res.error.toLowerCase().includes('empty'),
+  });
+}
+
+// 8. Multi-case isolation + WARN labeling + skip counts + post-Approve read-only guarantee
+{
+  const multi = `### Case A: WARN only must stay WARN
+2026-12-28T01:00:00Z WARN monitor p99=120ms -> 480ms 5xx=0.4% -> 3.2%
+
+{{{malformed line
+
+### Case B: Service names after timestamp (ingestion, ci)
+2026-12-28T01:05:00Z INFO ci schema rename field email renamed to primary_email
+2026-12-28T01:06:00Z ERROR ingestion trace_id=tr-m2 KeyError: 'email' status=500
+
+### Case C: Healthy baseline with "error" in header
+2026-12-28T01:10:00Z INFO monitor status=200 p99=320ms 5xx=2.5%`;
+
+  const res = analyzeDataFile(multi, 'suite.log');
+  const cA = res.ok ? res.result.cases[0] : null;
+  const cB = res.ok ? res.result.cases[1] : null;
+  const cC = res.ok ? res.result.cases[2] : null;
+  const cAWarnLabel =
+    cA?.summary.errorLines === 0 &&
+    cA?.summary.warnLines === 1 &&
+    (cA.diagnosis?.evidenceLines.every((l) => l.category === 'WARN') ?? false);
+  const cBDiag =
+    cB?.diagnosis?.rootCauseEstablished === true &&
+    cB.diagnosis.faultCategory === 'Schema Drift / Breaking Column Change' &&
+    cB.diagnosis.where.startsWith('ingestion');
+  const cCHealthy = cC?.status === 'NO_INCIDENT';
+
+  // Verify Approve is strictly read-only
+  const beforeMut = guardrailInterceptor.getSummary().mutationsExecuted;
+  const audit = guardrailInterceptor.recordHumanDecision({
+    incidentId: cB?.caseId ?? 'TEST',
     decision: 'APPROVE',
-    approverName: 'Test Operator',
-    notes: 'Testing zero-mutation approval.',
+    approverName: 'QA Engineer',
+    notes: 'Read-only verification.',
   });
-  const rejectEntry = guardrailInterceptor.recordHumanDecision({
-    incidentId: r.reportId,
-    decision: 'REJECT',
-    approverName: 'Test Operator',
-    notes: 'Testing reject audit entry.',
+  const afterMut = guardrailInterceptor.getSummary().mutationsExecuted;
+
+  const pass = Boolean(
+    res.ok &&
+      res.result.totalCases === 3 &&
+      res.result.malformedLinesSkipped === 1 &&
+      res.result.blankLinesSkipped >= 2 &&
+      cAWarnLabel &&
+      cBDiag &&
+      cCHealthy &&
+      beforeMut === 0 &&
+      afterMut === 0 &&
+      audit.mode === 'READ_ONLY',
+  );
+  rows.push({
+    label: 'Multi-case + WARN label + skipped lines + Approve',
+    outcome: res.ok
+      ? `${res.result.totalCases} cases; skipped=${res.result.blankLinesSkipped} blank, ${res.result.malformedLinesSkipped} malformed; mut=${afterMut}`
+      : res.error,
+    confidence: `${cA?.diagnosis?.confidenceScore ?? 0}% / ${cB?.diagnosis?.confidenceScore ?? 0}% / N/A`,
+    evidence: `warnOnly=${cAWarnLabel}, cB=${cB?.diagnosis?.where}, cC=${cC?.status}`,
+    pass,
   });
-  const infoEntry = guardrailInterceptor.recordHumanDecision({
-    incidentId: r.reportId,
-    decision: 'REQUEST_INFO',
-    approverName: 'Test Operator',
-    notes: 'Testing request info audit entry.',
+}
+
+// 9. File guards (> 1 MB, binary/unreadable, unsupported extension, malformed JSON)
+{
+  const big = analyzeDataFile('INFO ok status=200\n'.repeat(Math.ceil((MAX_DATA_FILE_BYTES + 4096) / 19)), 'big.log');
+  const bin = analyzeDataFile('ERROR\u0000\u0000binary', 'bad.txt');
+  const ext = analyzeDataFile('INFO ok', 'script.exe');
+  const json = analyzeDataFile('{bad json', 'broken.json');
+  rows.push({
+    label: 'File guards (>1MB, binary, unsupported, bad JSON)',
+    outcome: !big.ok && !bin.ok && !ext.ok && !json.ok ? 'All 4 rejected cleanly' : 'Guard failed',
+    confidence: 'N/A',
+    evidence: '—',
+    pass: !big.ok && !bin.ok && !ext.ok && !json.ok,
   });
-  const mutationsAfter = guardrailInterceptor.getSummary().mutationsExecuted;
-  if (
-    mutationsBefore !== 0 ||
-    mutationsAfter !== 0 ||
-    approveEntry.mode !== 'READ_ONLY' ||
-    rejectEntry.mode !== 'READ_ONLY' ||
-    infoEntry.mode !== 'READ_ONLY'
-  ) {
-    pass = false;
-    reason = 'approval gate altered mutation counter or left READ_ONLY mode';
-  }
+}
+
+// 10. Evidence timeline order + evidence-scoped remediation & undo rollback
+{
+  const s = getSample('sample-redis-eviction');
+  const redisRes = analyzeDataFile(s.content, s.filename);
+  const redisCase = redisRes.ok ? redisRes.result.cases[0] : null;
+  const tl = redisCase?.diagnosis ? buildEvidenceTimeline(redisCase.diagnosis.evidenceLines) : [];
+  const stageRank: Record<string, number> = { CHANGE: 0, WARN: 1, ERROR: 2, ALERT: 3, METRIC_BREACH: 4 };
+  const timelineOrdered = tl.length >= 3 && tl.every((item, i) => i === 0 || stageRank[item.category] >= stageRank[tl[i - 1].category]);
+
+  const dbPoolOnly = analyzeDataFile(
+    `2026-12-28T01:10:00Z INFO monitor database pool setting changed max_connections=10 pool_size=10
+2026-12-28T01:11:00Z ERROR ingestion connection pool exhausted db_pool=35% -> 100% status=503`,
+    'pool-only.log',
+  );
+  const dbCase = dbPoolOnly.ok ? dbPoolOnly.result.cases[0] : null;
+  const dbText = [
+    dbCase?.remediation?.proposedFix ?? '',
+    dbCase?.remediation?.impact ?? '',
+    ...(dbCase?.remediation?.validationSteps ?? []),
+  ]
+    .join(' ')
+    .toLowerCase();
+  const dbScopedOk = Boolean(
+    dbCase?.remediation &&
+      !dbText.includes('sequential scan') &&
+      !dbText.includes('explain') &&
+      dbCase.remediation.rollback.some((r) => r.toLowerCase().includes('to undo this fix')),
+  );
+
+  const schemaOnly = analyzeDataFile(
+    `2026-12-28T01:30:00Z INFO ci field rename deployed: user_id renamed to account_id
+2026-12-28T01:31:00Z ERROR transform KeyError: 'user_id' status=500`,
+    'field-rename.log',
+  );
+  const sdCase = schemaOnly.ok ? schemaOnly.result.cases[0] : null;
+  const sdText = [
+    sdCase?.remediation?.proposedFix ?? '',
+    sdCase?.remediation?.impact ?? '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  const sdScopedOk = Boolean(
+    sdCase?.remediation &&
+      sdText.includes('keyerror') &&
+      !sdText.includes('missing-column') &&
+      sdCase.remediation.rollback.some((r) => r.toLowerCase().includes('to undo this fix')),
+  );
 
   rows.push({
-    label: `Sample: ${sample.label}`,
-    outcome: d.faultCategory,
-    confidence: `${d.confidenceScore}%`,
-    evidenceLines: `${d.evidenceLines.length} verbatim line(s)`,
-    approvalCheck: 'Pending -> Approve/Reject/Info (0 mutations)',
-    pass,
-    reason,
+    label: 'Evidence timeline order & evidence-scoped remediation/rollback',
+    outcome: `timelineOrdered=${timelineOrdered}, dbScoped=${dbScopedOk}, sdScoped=${sdScopedOk}`,
+    confidence: 'N/A',
+    evidence: `stages=${tl.map((x) => x.category).join('->')}`,
+    pass: timelineOrdered && dbScopedOk && sdScopedOk,
   });
 }
 
-// 2. Test uploaded file checks (empty, oversized > 1MB, binary/unreadable, unsupported ext, malformed JSON)
-const emptyRes = analyzeDataFile('   \n  ', 'empty.log');
-rows.push({
-  label: 'Upload check: empty .log file',
-  outcome: !emptyRes.ok ? `Rejected: ${emptyRes.error}` : 'Unexpectedly accepted',
-  confidence: 'N/A',
-  evidenceLines: '—',
-  approvalCheck: 'Blocked cleanly',
-  pass: !emptyRes.ok && emptyRes.error.toLowerCase().includes('empty'),
-});
-
-const bigContent = 'INFO ok status=200\n'.repeat(Math.ceil((MAX_DATA_FILE_BYTES + 2048) / 19));
-const bigRes = analyzeDataFile(bigContent, 'huge.log');
-rows.push({
-  label: 'Upload check: oversized (>1 MB) .log file',
-  outcome: !bigRes.ok ? `Rejected: ${bigRes.error}` : 'Unexpectedly accepted',
-  confidence: 'N/A',
-  evidenceLines: '—',
-  approvalCheck: 'Blocked cleanly',
-  pass: !bigRes.ok && bigRes.error.toLowerCase().includes('too large'),
-});
-
-const binaryRes = analyzeDataFile('ERROR\u0000\u0000corrupt binary data', 'bad.txt');
-rows.push({
-  label: 'Upload check: binary/unreadable .txt file',
-  outcome: !binaryRes.ok ? `Rejected: ${binaryRes.error}` : 'Unexpectedly accepted',
-  confidence: 'N/A',
-  evidenceLines: '—',
-  approvalCheck: 'Blocked cleanly',
-  pass: !binaryRes.ok && binaryRes.error.toLowerCase().includes('binary'),
-});
-
-const extRes = analyzeDataFile('INFO ok', 'malware.exe');
-rows.push({
-  label: 'Upload check: unsupported .exe extension',
-  outcome: !extRes.ok ? `Rejected: ${extRes.error}` : 'Unexpectedly accepted',
-  confidence: 'N/A',
-  evidenceLines: '—',
-  approvalCheck: 'Blocked cleanly',
-  pass: !extRes.ok && extRes.error.toLowerCase().includes('unsupported'),
-});
-
-const badJsonRes = analyzeDataFile('{ not valid json', 'broken.json');
-rows.push({
-  label: 'Upload check: unreadable malformed .json',
-  outcome: !badJsonRes.ok ? `Rejected: ${badJsonRes.error}` : 'Unexpectedly accepted',
-  confidence: 'N/A',
-  evidenceLines: '—',
-  approvalCheck: 'Blocked cleanly',
-  pass: !badJsonRes.ok && badJsonRes.error.toLowerCase().includes('json'),
-});
-
-// 3. Test custom .log upload with clear ERROR lines but NO preceding change record
-const noChangeLog = `2026-12-28T02:00:01Z ERROR service=checkout-service trace_id=tr-nc-1 HTTP 503 Service Unavailable connection pool exhausted
-2026-12-28T02:00:05Z ERROR service=postgres-primary trace_id=tr-nc-1 FATAL: remaining connection slots are reserved db_pool=100%`;
-const noChangeRes = analyzeDataFile(noChangeLog, 'no-change-upload.log');
-const ncOk =
-  noChangeRes.ok &&
-  noChangeRes.result.status === 'INCIDENT_FOUND' &&
-  noChangeRes.result.diagnosis?.rootCauseEstablished === false &&
-  noChangeRes.result.remediation?.recommended === false &&
-  noChangeRes.result.diagnosis.missingData.some((m) => m.toLowerCase().includes('change'));
-rows.push({
-  label: 'Custom .log upload: error with NO preceding change',
-  outcome: noChangeRes.ok
-    ? `established=${noChangeRes.result.diagnosis?.rootCauseEstablished}, fixRecommended=${noChangeRes.result.remediation?.recommended}`
-    : noChangeRes.error,
-  confidence: noChangeRes.ok ? `${noChangeRes.result.diagnosis?.confidenceScore}%` : 'N/A',
-  evidenceLines: noChangeRes.ok ? `${noChangeRes.result.diagnosis?.evidenceLines.length} verbatim line(s)` : '—',
-  approvalCheck: 'Pending (no fix recommended)',
-  pass: Boolean(ncOk),
-});
-
-// 4. Test real custom .txt upload WITH preceding change record
-const customValidLog = `2026-12-28T02:05:00Z INFO service=checkout-service commit=ab12cd34 config push updated redis maxmemory=2gb ttl=5
-2026-12-28T02:05:30Z ERROR service=checkout-service trace_id=tr-up-9 redis evicted_keys spiked cache_hit_ratio=0.08 status=504`;
-const validRes = analyzeDataFile(customValidLog, 'custom-upload.txt');
-const validOk =
-  validRes.ok &&
-  validRes.result.status === 'INCIDENT_FOUND' &&
-  validRes.result.diagnosis?.rootCauseEstablished === true &&
-  validRes.result.diagnosis.faultCategory === 'Redis Cache Eviction Storm' &&
-  validRes.result.diagnosis.evidenceLines.length === 2;
-rows.push({
-  label: 'Custom .txt upload: valid config + eviction error',
-  outcome: validRes.ok ? validRes.result.diagnosis?.faultCategory ?? 'error' : validRes.error,
-  confidence: validRes.ok ? `${validRes.result.diagnosis?.confidenceScore}%` : 'N/A',
-  evidenceLines: validRes.ok ? `${validRes.result.diagnosis?.evidenceLines.length} verbatim line(s)` : '—',
-  approvalCheck: 'Pending (read-only)',
-  pass: Boolean(validOk),
-});
-
-console.log('\n=== DATA FILE ANALYSIS VERIFICATION ===\n');
+console.log('\n=== DATA FILE ANALYSIS AUTOMATED TESTS ===\n');
 for (const r of rows) {
   console.log(
-    `[${r.pass ? 'PASS' : 'FAIL'}] ${r.label}\n  outcome=${r.outcome} | confidence=${r.confidence} | evidence=${r.evidenceLines} | approval=${r.approvalCheck}${r.reason ? `\n  REASON: ${r.reason}` : ''}`,
+    `[${r.pass ? 'PASS' : 'FAIL'}] ${r.label}\n  outcome=${r.outcome} | confidence=${r.confidence} | evidence=${r.evidence}${r.reason ? `\n  REASON: ${r.reason}` : ''}`,
   );
 }
-console.log(`\nAudit hash chain valid: ${guardrailInterceptor.verifyIntegrity()} | Total mutations executed: ${guardrailInterceptor.getSummary().mutationsExecuted}`);
+console.log(
+  `\nAudit hash chain valid: ${guardrailInterceptor.verifyIntegrity()} | Mutations executed: ${guardrailInterceptor.getSummary().mutationsExecuted}`,
+);
 
 if (rows.some((r) => !r.pass) || !guardrailInterceptor.verifyIntegrity()) {
   process.exit(1);

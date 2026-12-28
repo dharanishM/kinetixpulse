@@ -700,7 +700,7 @@ export const pspLimiterConfig = {
         steps: [
           'Escalate immediately to on-call SRE lead for manual host/cluster inspection.',
           'Only roll back the most recent verified production release after confirming exact timestamp overlap.',
-          'Re-run Abyssal RCA once traces, logs, and DB metrics are restored.',
+          'Re-run Kinetix Pulse once traces, logs, and DB metrics are restored.',
         ],
       },
     };
@@ -755,7 +755,7 @@ export const pspLimiterConfig = {
       ],
       steps: [
         `Revert manual config change applied to ${targetService}.`,
-        'Capture fresh log/trace bundle and re-run Abyssal RCA for deeper inspection.',
+        'Capture fresh log/trace bundle and re-run Kinetix Pulse for deeper inspection.',
       ],
     },
   };

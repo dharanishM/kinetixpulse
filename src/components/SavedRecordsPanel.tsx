@@ -401,23 +401,23 @@ export function SavedRecordsPanel({
 
   const handleExportTabJson = () => {
     if (tab === 'incidents') {
-      exportJsonReport('abyssal-incidents', filteredIncidents);
+      exportJsonReport('kinetix-pulse-incidents', filteredIncidents);
       onReportExported?.('Incidents JSON report');
     } else if (tab === 'signals') {
-      exportJsonReport('abyssal-signals', filteredSignals);
+      exportJsonReport('kinetix-pulse-signals', filteredSignals);
       onReportExported?.('Custom signals JSON report');
     } else if (tab === 'audit') {
-      exportJsonReport('abyssal-audit-logs', filteredAuditLogs);
+      exportJsonReport('kinetix-pulse-audit-logs', filteredAuditLogs);
       onReportExported?.('Audit logs JSON report');
     } else if (tab === 'analytics') {
-      exportJsonReport('abyssal-analytics', {
+      exportJsonReport('kinetix-pulse-analytics', {
         scope: isAdmin ? 'admin' : 'operator',
         ...analytics,
         recent_activities: activityLogs.slice(0, 50),
       });
       onReportExported?.('Analytics JSON report');
     } else if (tab === 'users') {
-      exportJsonReport('abyssal-users', filteredUsers);
+      exportJsonReport('kinetix-pulse-users', filteredUsers);
       onReportExported?.('Users JSON report');
     }
   };

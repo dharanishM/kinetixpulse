@@ -60,6 +60,10 @@ const MUTATION_TEST_PAYLOADS: Array<{
 
 let mutationTestIndex = 0;
 
+// Tracks whether each analyzed Data File Analysis case established a root cause,
+// so unestablished cases cannot receive APPROVE or REJECT decisions server-side.
+const analyzedCaseEstablished = new Map<string, boolean>();
+
 function hasLiveLlmKey(): boolean {
   const g = process.env.GEMINI_API_KEY;
   return Boolean(g && g !== 'MY_GEMINI_API_KEY' && g.trim().length > 10);
@@ -92,7 +96,7 @@ async function startServer() {
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, mode: 'READ_ONLY', service: 'abyssal-rca' });
+    res.json({ ok: true, mode: 'READ_ONLY', service: 'kinetix-pulse' });
   });
 
   app.get('/api/telemetry/state', (_req, res) => {
@@ -474,6 +478,14 @@ async function startServer() {
         return;
       }
 
+      for (const c of data.result.cases) {
+        analyzedCaseEstablished.set(c.caseId, Boolean(c.diagnosis?.rootCauseEstablished));
+      }
+      if (analyzedCaseEstablished.size > 2000) {
+        const oldestKey = analyzedCaseEstablished.keys().next().value;
+        if (oldestKey) analyzedCaseEstablished.delete(oldestKey);
+      }
+
       res.status(200).json({
         result: data.result,
         auditEntry: audit,
@@ -502,6 +514,14 @@ async function startServer() {
     }
     if (rawDecision !== 'APPROVE' && rawDecision !== 'REJECT' && rawDecision !== 'REQUEST_INFO') {
       res.status(400).json({ error: 'Decision must be APPROVE, REJECT, or REQUEST_INFO.' });
+      return;
+    }
+
+    const established = analyzedCaseEstablished.get(reportId);
+    if (established === false && rawDecision !== 'REQUEST_INFO') {
+      res.status(400).json({
+        error: 'Root cause is not established for this case. Only "Request information" is allowed.',
+      });
       return;
     }
 
@@ -559,11 +579,11 @@ async function startServer() {
 
   const port = Number(process.env.PORT ?? 3000);
   app.listen(port, '0.0.0.0', () => {
-    console.log(`Abyssal RCA server listening on http://localhost:${port} (read-only airgap active)`);
+    console.log(`Kinetix Pulse server listening on http://localhost:${port} (read-only airgap active)`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start Abyssal RCA server:', err);
+  console.error('Failed to start Kinetix Pulse server:', err);
   process.exit(1);
 });

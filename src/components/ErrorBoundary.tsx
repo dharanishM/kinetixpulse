@@ -30,7 +30,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error('Abyssal RCA ErrorBoundary caught error:', error, info.componentStack);
+    console.error('Kinetix Pulse ErrorBoundary caught error:', error, info.componentStack);
   }
 
   handleReload = () => {

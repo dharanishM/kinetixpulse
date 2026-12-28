@@ -307,7 +307,7 @@ export async function checkIsAdmin(user: User | null): Promise<boolean> {
 export async function grantAdminAccess(
   targetUid: string,
   grantedByUid: string,
-  note = 'Granted via Abyssal RCA Admin Console',
+  note = 'Granted via Kinetix Pulse Admin Console',
 ): Promise<void> {
   const safeId = sanitizeDocId(targetUid, 'USR');
   const path = `admins/${safeId}`;

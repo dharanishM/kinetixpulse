@@ -114,4 +114,21 @@ INFO auth token check looked normal`,
 2026-12-28T01:41:00Z,INFO,checkout-service,tr-h-002,200,74,0.12,34,Checkout completed normally cache_hit_ratio=0.95
 2026-12-28T01:41:30Z,INFO,postgres-primary,tr-h-002,200,13,0.00,35,Connections healthy 70/200`,
   },
+  {
+    id: 'sample-multi-case',
+    label: 'Combined multi-case suite (### headers, .log)',
+    filename: 'multi-case-suite.log',
+    format: 'log',
+    description: 'Multiple test cases separated by "### " headers, each analyzed independently with isolated evidence.',
+    content: `### Case 1: Redis Eviction After Config Push
+2026-12-28T01:01:12Z INFO service=checkout-service type=config commit=c84d9f1a config change pushed: maxmemory=4gb maxmemoryPolicy=allkeys-random defaultTtlSeconds=5
+2026-12-28T01:02:18Z ERROR service=checkout-service trace_id=tr-m101 redis evicted_keys spiked cache_hit_ratio=0.06 status=504 p99=1480ms 5xx=8.4%
+
+### Case 2: Ambiguous Signal (No Change Record)
+WARN sporadic latency bump noticed across mixed routes
+{{{malformed fragment
+
+### Case 3: Healthy Traffic Baseline
+2026-12-28T01:40:00Z INFO service=api-gateway trace_id=tr-m301 status=200 p99=92ms 5xx=0.18% db_pool=32%`,
+  },
 ];
